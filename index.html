@@ -1430,7 +1430,19 @@
 
     // MUST be called synchronously inside a direct user tap handler the first time (iOS NotAllowedError).
     // Recovers from 'suspended' AND iOS-only 'interrupted' states, and recreates a 'closed' context.
-    function getAudioContext() {
+    // fresh=true (Play / Restart / Resume taps only): discard the old context and build a new one
+    // inside the gesture. iOS can leave a context reporting 'running' with a frozen clock (after a
+    // Re-Chart, screen recording, app switch or route change); a new context always starts clean.
+    function getAudioContext(fresh) {
+      if (fresh && appState.audioCtx) {
+        const old = appState.audioCtx;
+        appState.audioCtx = null;
+        try { old.onstatechange = null; } catch (_) {}
+        try {
+          const p = old.close();
+          if (p && typeof p.catch === 'function') p.catch(() => {});
+        } catch (_) { /* already closed */ }
+      }
       if (!appState.audioCtx || appState.audioCtx.state === 'closed') {
         const AudioCtx = window.AudioContext || window.webkitAudioContext;
         if (!AudioCtx) throw new Error('Web Audio is not supported in this browser.');
@@ -3076,6 +3088,8 @@
       audioStartCtxTime: 0,
       audioStartOffset: 0,   // playback-buffer position (s) the current/next source starts from
       pausedAudioPos: 0,     // exact playback-buffer position captured at pause
+      ctxLastTime: -1,       // last AudioContext.currentTime seen by the frame loop
+      ctxAdvancePerf: 0,     // performance.now() when that clock last moved
       songTime: 0,           // chart clock = buffer position - audio offset
       canvasRect: null,
       hudCache: { score: '', acc: '', timer: '' },
@@ -3362,6 +3376,18 @@
     }
 
     // Exact playback-buffer position right now (works mid-countdown and with a frozen/interrupted context)
+    // iOS can report state 'running' while currentTime never moves. Track real progress.
+    const AUDIO_STALL_MS = 500;
+    function trackAudioClock(ac, nowPerf) {
+      if (ac && ac.currentTime !== game.ctxLastTime) {
+        game.ctxLastTime = ac.currentTime;
+        game.ctxAdvancePerf = nowPerf;
+      }
+    }
+    function audioClockHealthy(ac, nowPerf) {
+      return !!ac && ac.state === 'running' && (nowPerf - game.ctxAdvancePerf) <= AUDIO_STALL_MS;
+    }
+
     function liveChartTime() {
       return game.audioStartOffset + (appState.audioCtx.currentTime - game.audioStartCtxTime) - getAudioOffsetSec();
     }
@@ -3456,8 +3482,10 @@
       }
       game.loading = true;
       try {
-        // Synchronous inside the Play / Restart / Play Again tap: creates or resumes the context
-        getAudioContext();
+        // Synchronous inside the Play / Restart / Play Again tap: build a fresh, unlocked context
+        // (stop the old source first: it belongs to the context being replaced)
+        stopPlaybackSource();
+        getAudioContext(true);
 
         // Freeze any previous run (Restart from Pause) before awaiting anything
         game.active = false;
@@ -3561,6 +3589,9 @@
       // Same formula as the live clock, so there is no jump when the audio source takes over
       game.songTime = game.audioStartOffset - COUNTDOWN_SEC - getAudioOffsetSec();
       game.lastFramePerf = nowPerf;
+      // Grace period for the clock to start moving after a (fresh) context resumes
+      game.ctxLastTime = appState.audioCtx ? appState.audioCtx.currentTime : -1;
+      game.ctxAdvancePerf = nowPerf;
 
       playCountdownTick(false);
       if (appState.audioCtx?.state === 'running' && !launchAudioFromOffset(game.audioStartOffset, COUNTDOWN_SEC)) return;
@@ -3614,8 +3645,9 @@
 
     function resumeGame() {
       if (!game.active || !game.paused) return;
-      // Direct tap: resume a suspended/interrupted context synchronously (NotAllowedError-safe)
-      try { getAudioContext(); } catch (_) { /* surfaced on launch */ }
+      // Direct tap: a fresh context created synchronously in the gesture (NotAllowedError-safe and
+      // immune to a context that iOS left frozen or 'interrupted')
+      try { getAudioContext(true); } catch (_) { /* surfaced on launch */ }
       game.lookahead = (LOOKAHEAD_BY_DIFF[game.difficulty] || 2.05) / Math.max(0.5, appState.noteSpeed);
       document.getElementById('overlay-pause').classList.remove('visible');
       beginCountdownAndPlay(game.pausedAudioPos);
@@ -3894,7 +3926,20 @@
     /* =========================================================================
        8. 60FPS HIGH-DPI 3D FRETBOARD, RECEPTORS, NOTES, FLAMES & SOLO HUD RENDERER
        ========================================================================= */
+    // Any exception inside a frame used to silently kill the requestAnimationFrame chain (frozen
+    // screen). Now it pauses and shows the message so on-device problems are visible.
     function gameLoop(nowPerf) {
+      try {
+        gameLoopStep(nowPerf);
+      } catch (err) {
+        if (game.rafId) cancelAnimationFrame(game.rafId);
+        game.rafId = null;
+        try { pauseGame(); } catch (_) {}
+        showToast(`Game error: ${(err && err.message) || err}`, 6000);
+      }
+    }
+
+    function gameLoopStep(nowPerf) {
       if (!game.active || game.paused) return;
 
       const dtFrame = Math.min(0.05, Math.max(0.001, (nowPerf - game.lastFramePerf) / 1000));
@@ -3904,30 +3949,43 @@
       // Chart clock = playback-buffer position - audio offset, in BOTH phases, so the countdown hands
       // over to the audio clock with no jump and Pause/Resume restarts at the exact buffer position.
       if (game.inCountdown) {
+        // The 3-2-1 always runs on the wall clock, so a stuck audio clock can never freeze it.
         const ac = appState.audioCtx;
+        trackAudioClock(ac, nowPerf);
+        const audioOk = audioClockHealthy(ac, nowPerf);
         const wallRem = (game.countdownEndPerf - performance.now()) / 1000;
-        if (!game.audioSource && ac?.state === 'running' &&
-            !launchAudioFromOffset(game.audioStartOffset, Math.max(0, wallRem))) return;
-        const remSec = game.audioSource && ac?.state === 'running' ? game.audioStartCtxTime - ac.currentTime : wallRem;
+        if (audioOk) {
+          // (Re)schedule the source to begin exactly at countdown zero. Re-aligns if the audio clock
+          // started late (common right after an iOS resume); a not-yet-started source is inaudible.
+          const audioRem = game.audioSource ? game.audioStartCtxTime - ac.currentTime : null;
+          if (audioRem === null || (wallRem > 0 && Math.abs(audioRem - wallRem) > 0.08)) {
+            if (!launchAudioFromOffset(game.audioStartOffset, Math.max(0, wallRem))) return;
+          }
+        }
+        const remSec = audioOk && game.audioSource ? game.audioStartCtxTime - ac.currentTime : wallRem;
         const nextNum = Math.ceil(remSec / 0.65);
         if (nextNum < game.countdownValue && nextNum >= 1) {
           game.countdownValue = nextNum;
           playCountdownTick(false);
         }
-        game.songTime = game.audioSource ? liveChartTime() : game.audioStartOffset - Math.max(0, remSec) - getAudioOffsetSec();
-        if (ac?.state !== 'running' && (game.audioSource || remSec <= AUDIO_START_LEAD)) {
+        game.songTime = audioOk && game.audioSource
+          ? liveChartTime()
+          : game.audioStartOffset - Math.max(0, wallRem) - getAudioOffsetSec();
+        if (!audioOk && wallRem <= AUDIO_START_LEAD) {
+          // Audio never came up: wait in Pause; the Resume tap builds a fresh context
           pauseGame();
-          showToast('Tap Resume to start audio.', 2600);
+          showToast('Audio did not start — tap Resume to try again.', 3200);
           return;
         }
-        if (game.audioSource && remSec <= 0) {
+        if (audioOk && game.audioSource && remSec <= 0) {
           game.inCountdown = false;
           playCountdownTick(true);
         }
       } else {
         const ctxAudio = appState.audioCtx;
-        if (!ctxAudio || ctxAudio.state !== 'running') {
-          // currentTime is frozen (interrupted / suspended): freeze in Pause instead of drifting
+        trackAudioClock(ctxAudio, nowPerf);
+        if (!audioClockHealthy(ctxAudio, nowPerf)) {
+          // Clock interrupted, suspended or frozen: freeze in Pause instead of drifting
           pauseGame();
           showToast('Audio was interrupted — tap Resume to continue.', 3200);
           return;

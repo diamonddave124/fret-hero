@@ -53,6 +53,11 @@
       -webkit-font-smoothing: antialiased;
     }
 
+    /* Kill iOS double-tap-zoom delay on every button (pills, pause, close X included) */
+    button {
+      touch-action: manipulation;
+    }
+
     input[type="text"] {
       user-select: text;
       -webkit-user-select: text;
@@ -636,8 +641,8 @@
     .hud-top {
       position: absolute;
       top: calc(var(--safe-top) + 10px);
-      left: 12px;
-      right: 12px;
+      left: calc(12px + var(--safe-left));
+      right: calc(12px + var(--safe-right));
       display: flex;
       justify-content: space-between;
       align-items: flex-start;
@@ -763,7 +768,7 @@
       display: none;
       align-items: center;
       justify-content: center;
-      padding: 18px;
+      padding: calc(18px + var(--safe-top)) calc(18px + var(--safe-right)) calc(18px + var(--safe-bottom)) calc(18px + var(--safe-left));
       z-index: 50;
     }
 
@@ -775,6 +780,7 @@
       width: 100%;
       max-width: 440px;
       max-height: 88vh;
+      max-height: min(88vh, 100%);
       overflow-y: auto;
       -webkit-overflow-scrolling: touch;
       touch-action: pan-y;
@@ -1312,8 +1318,19 @@
       audioCtx: null,
       db: null,
       memoryFallbackSongs: [],
-      pendingConfirmCallback: null
+      pendingConfirmCallback: null,
+      dbLost: false,
+      audioUnlocked: false,
+      // Single heavy-decode lock: Add-Song analysis, Re-Chart and playback decode never overlap
+      heavyTask: null,
+      benchRunning: false
     };
+
+    function heavyTaskBusyMessage() {
+      return appState.heavyTask === 'rechart'
+        ? 'Please wait — a song is still being re-charted.'
+        : 'Please wait — a song is still being analyzed.';
+    }
 
     function safeGetLS(key, fallback) {
       try {
@@ -1374,15 +1391,53 @@
       return `${String(m).padStart(2, '0')}:${String(r).padStart(2, '0')}`;
     }
 
+    // MUST be called synchronously inside a direct user tap handler the first time (iOS NotAllowedError).
+    // Recovers from 'suspended' AND iOS-only 'interrupted' states, and recreates a 'closed' context.
     function getAudioContext() {
-      if (!appState.audioCtx) {
+      if (!appState.audioCtx || appState.audioCtx.state === 'closed') {
         const AudioCtx = window.AudioContext || window.webkitAudioContext;
-        appState.audioCtx = new AudioCtx();
+        if (!AudioCtx) throw new Error('Web Audio is not supported in this browser.');
+        // iOS 17+: play through the ringer/silent switch like a music app instead of being muted
+        try {
+          if (navigator.audioSession && navigator.audioSession.type !== 'playback') {
+            navigator.audioSession.type = 'playback';
+          }
+        } catch (_) { /* optional API */ }
+        const created = new AudioCtx();
+        created.onstatechange = () => handleAudioStateChange(created);
+        appState.audioCtx = created;
+        appState.audioUnlocked = false;
       }
-      if (appState.audioCtx.state === 'suspended') {
-        appState.audioCtx.resume().catch(() => {});
+      const ac = appState.audioCtx;
+      if (ac.state !== 'running') {
+        try {
+          const p = ac.resume();
+          if (p && typeof p.catch === 'function') p.catch(() => {});
+        } catch (_) { /* resume outside a gesture may throw on old WebKit */ }
       }
-      return appState.audioCtx;
+      // Legacy iOS unlock: start a 1-sample silent buffer inside the same tap (repeated while
+      // the context isn't running, since a non-gesture call can't unlock it)
+      if (!appState.audioUnlocked || ac.state !== 'running') {
+        try {
+          const silent = ac.createBuffer(1, 1, ac.sampleRate);
+          const s = ac.createBufferSource();
+          s.buffer = silent;
+          s.connect(ac.destination);
+          s.start(0);
+          appState.audioUnlocked = true;
+        } catch (_) { /* ignore */ }
+      }
+      return ac;
+    }
+
+    // iOS phone call / Siri / AirPods route change flips the context to 'interrupted' or 'suspended'
+    // while the page stays visible. Freeze the game in the Pause menu so chart and audio never drift.
+    function handleAudioStateChange(ac) {
+      if (ac !== appState.audioCtx) return;
+      if (ac.state !== 'running' && game.active && !game.paused && !game.inCountdown) {
+        pauseGame();
+        showToast('Audio was interrupted — tap Resume to continue.', 3200);
+      }
     }
 
     // Block Safari pinch-zoom and double-tap zoom gestures globally
@@ -1391,7 +1446,11 @@
     let lastTouchEnd = 0;
     document.addEventListener('touchend', e => {
       const now = Date.now();
-      if (now - lastTouchEnd < 260 && e.target.tagName !== 'INPUT') {
+      // Never cancel touchend on controls: doing so suppresses the click, which made the Pause
+      // button (tapped right after a lane tap) and fast pill/slider taps silently ignore input.
+      const t = e.target;
+      const isControl = t && t.closest && t.closest('button, input, label, select, textarea, a');
+      if (now - lastTouchEnd < 260 && !isControl) {
         e.preventDefault();
       }
       lastTouchEnd = now;
@@ -1447,17 +1506,77 @@
           storedAudio.bytes.byteOffset + storedAudio.bytes.byteLength
         );
       }
-      const buf = await readFileAsArrayBuffer(storedAudio);
-      return buf.slice(0);
+      // File / legacy Blob records: arrayBuffer() already returns a fresh private buffer
+      return readFileAsArrayBuffer(storedAudio);
+    }
+
+    // Promise + legacy-callback decodeAudioData that ALWAYS settles with an Error object
+    // (old WebKit calls the error callback with null, which crashed the UI error handlers).
+    function decodeAudioDataCompat(audioCtx, arrayBuffer) {
+      return new Promise((resolve, reject) => {
+        let done = false;
+        const ok = (buf) => {
+          if (done) return;
+          done = true;
+          if (buf) resolve(buf);
+          else reject(new Error('The audio decoder returned no data.'));
+        };
+        const fail = (err) => {
+          if (done) return;
+          done = true;
+          reject(err && err.message ? err : new Error('Unable to decode audio — the file may be corrupt or in an unsupported format.'));
+        };
+        try {
+          const p = audioCtx.decodeAudioData(arrayBuffer, ok, fail);
+          if (p && typeof p.then === 'function') p.then(ok, fail);
+        } catch (err) {
+          fail(err);
+        }
+      });
+    }
+
+    function isQuotaError(err) {
+      return !!err && (err.name === 'QuotaExceededError' || err.code === 22 || /quota/i.test(err.message || ''));
+    }
+
+    function describeSaveFailure(res, title) {
+      if (res && res.quota) {
+        return `Storage full: "${title}" could not be saved to this device and will only last until the app closes. Delete some songs or free up iPhone storage, then try again.`;
+      }
+      return `"${title}" is saved for this session only (device storage is unavailable).`;
     }
 
     function openDB() {
       return new Promise((resolve) => {
-        if (!window.indexedDB) {
-          resolve(null);
-          return;
-        }
+        let done = false;
+        let timer = null;
+        const finish = (db) => {
+          if (done) {
+            // A late success after the timeout: close it; the next save transparently reopens.
+            if (db) { try { db.close(); } catch (_) {} }
+            return;
+          }
+          done = true;
+          clearTimeout(timer);
+          if (db) {
+            db.onversionchange = () => { try { db.close(); } catch (_) {} };
+            // iOS can drop the IDB server connection after long backgrounding
+            db.onclose = () => {
+              if (appState.db === db) {
+                appState.db = null;
+                appState.dbLost = true;
+              }
+            };
+          }
+          resolve(db);
+        };
+        // Some iOS releases never fire success/error on the first open: don't hang the library
+        timer = setTimeout(() => finish(null), 5000);
         try {
+          if (!window.indexedDB) {
+            finish(null);
+            return;
+          }
           const req = indexedDB.open(DB_NAME, 1);
           req.onupgradeneeded = (e) => {
             const db = e.target.result;
@@ -1465,22 +1584,40 @@
               db.createObjectStore(DB_STORE, { keyPath: 'id' });
             }
           };
-          req.onsuccess = () => resolve(req.result);
-          req.onerror = () => resolve(null);
+          req.onsuccess = () => finish(req.result);
+          req.onerror = () => finish(null);
+          req.onblocked = () => finish(null);
         } catch (_) {
-          resolve(null);
+          finish(null);
         }
       });
     }
 
-    function dbGetAllSongs() {
-      return new Promise((resolve) => {
-        if (!appState.db) {
-          resolve([...appState.memoryFallbackSongs]);
-          return;
+    // Returns a live transaction, transparently reopening a lost connection once
+    // (InvalidStateError "Connection to Indexed Database server lost" on iOS).
+    async function getSongStoreTx(mode) {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (!appState.db && appState.dbLost) {
+          appState.db = await openDB();
+          appState.dbLost = !appState.db;
         }
+        if (!appState.db) return null;
         try {
-          const tx = appState.db.transaction(DB_STORE, 'readonly');
+          return appState.db.transaction(DB_STORE, mode);
+        } catch (_) {
+          try { appState.db.close(); } catch (__) {}
+          appState.db = null;
+          appState.dbLost = true;
+        }
+      }
+      return null;
+    }
+
+    async function dbGetAllSongs() {
+      const tx = await getSongStoreTx('readonly');
+      if (!tx) return [...appState.memoryFallbackSongs];
+      return new Promise((resolve) => {
+        try {
           const req = tx.objectStore(DB_STORE).getAll();
           req.onsuccess = () => resolve(req.result || []);
           req.onerror = () => resolve([...appState.memoryFallbackSongs]);
@@ -1490,49 +1627,54 @@
       });
     }
 
-    function dbSaveSong(songRecord) {
+    // Resolves { persisted, quota } — never rejects. Callers decide what to tell the user,
+    // so a "storage full" warning is never overwritten by a success toast.
+    async function dbSaveSong(songRecord) {
+      const keepInMemory = () => {
+        const idx = appState.memoryFallbackSongs.findIndex(s => s.id === songRecord.id);
+        if (idx >= 0) appState.memoryFallbackSongs[idx] = songRecord;
+        else appState.memoryFallbackSongs.push(songRecord);
+      };
+
+      const tx = await getSongStoreTx('readwrite');
+      if (!tx) {
+        keepInMemory();
+        return { persisted: false, quota: false };
+      }
+
       return new Promise((resolve) => {
-        const updateMemoryCopy = () => {
-          const idx = appState.memoryFallbackSongs.findIndex(s => s.id === songRecord.id);
-          if (idx >= 0) appState.memoryFallbackSongs[idx] = songRecord;
-          else appState.memoryFallbackSongs.push(songRecord);
+        let done = false;
+        const finish = (res) => {
+          if (done) return;
+          done = true;
+          if (!res.persisted) keepInMemory();
+          resolve(res);
         };
-
-        if (!appState.db) {
-          updateMemoryCopy();
-          resolve(false);
-          return;
-        }
-
+        const fail = (err) => finish({ persisted: false, quota: isQuotaError(err) });
         try {
-          const tx = appState.db.transaction(DB_STORE, 'readwrite');
-          tx.objectStore(DB_STORE).put(songRecord);
-          tx.oncomplete = () => resolve(true);
-          tx.onerror = () => {
-            updateMemoryCopy();
-            showToast('Saved for this session (browser storage quota or WebKit limit reached).', 3200);
-            resolve(false);
-          };
-        } catch (_) {
-          updateMemoryCopy();
-          showToast('Saved for this session (sandboxed preview storage).', 3200);
-          resolve(false);
+          const req = tx.objectStore(DB_STORE).put(songRecord);
+          req.onerror = () => fail(req.error);
+          tx.oncomplete = () => finish({ persisted: true, quota: false });
+          // WebKit reports QuotaExceededError on transaction ABORT (often with no request error)
+          tx.onabort = () => fail(tx.error || req.error);
+          tx.onerror = () => fail(tx.error || req.error);
+        } catch (err) {
+          try { tx.abort(); } catch (_) {}
+          fail(err);
         }
       });
     }
 
-    function dbDeleteSong(id) {
-      return new Promise((resolve) => {
-        appState.memoryFallbackSongs = appState.memoryFallbackSongs.filter(s => s.id !== id);
-        if (!appState.db) {
-          resolve();
-          return;
-        }
+    async function dbDeleteSong(id) {
+      appState.memoryFallbackSongs = appState.memoryFallbackSongs.filter(s => s.id !== id);
+      const tx = await getSongStoreTx('readwrite');
+      if (!tx) return;
+      await new Promise((resolve) => {
         try {
-          const tx = appState.db.transaction(DB_STORE, 'readwrite');
           tx.objectStore(DB_STORE).delete(id);
           tx.oncomplete = () => resolve();
           tx.onerror = () => resolve();
+          tx.onabort = () => resolve();
         } catch (_) {
           resolve();
         }
@@ -1564,17 +1706,13 @@
         const OfflineCtx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
         if (!OfflineCtx) throw new Error('OfflineAudioContext unavailable');
         const offline = new OfflineCtx(1, 1, targetRate);
-        decodedBuffer = await new Promise((resolve, reject) => {
-          const p = offline.decodeAudioData(arrayBuf.slice(0), resolve, reject);
-          if (p && typeof p.then === 'function') p.then(resolve, reject);
-        });
+        // Pass a slice: decodeAudioData DETACHES its input, and arrayBuf is needed for the fallback
+        decodedBuffer = await decodeAudioDataCompat(offline, arrayBuf.slice(0));
       } catch (_) {
-        // Fallback: native-rate AudioContext + JS decimation to ~22,050 Hz
+        // Fallback: native-rate AudioContext + JS decimation to ~22,050 Hz.
+        // arrayBuf is already a private copy (never the stored record) and this is its last use.
         const ctx = getAudioContext();
-        decodedBuffer = await new Promise((resolve, reject) => {
-          const p = ctx.decodeAudioData(arrayBuf.slice(0), resolve, reject);
-          if (p && typeof p.then === 'function') p.then(resolve, reject);
-        });
+        decodedBuffer = await decodeAudioDataCompat(ctx, arrayBuf);
       }
 
       const origRate = decodedBuffer.sampleRate;
@@ -1630,17 +1768,17 @@
 
     async function decodeForPlayback(storedAudio) {
       const ctx = getAudioContext();
+      // Private copy: the stored IndexedDB/library ArrayBuffer is never detached by decode
       const buf = await extractAudioArrayBufferCopy(storedAudio);
-      return new Promise((resolve, reject) => {
-        const p = ctx.decodeAudioData(buf, resolve, reject);
-        if (p && typeof p.then === 'function') p.then(resolve, reject);
-      });
+      return decodeAudioDataCompat(ctx, buf);
     }
 
     /* =========================================================================
        4. DSP AUTO-CHARTER CORE (RUNS IN BLOB WEB WORKER OR MAIN-THREAD FALLBACK)
        ========================================================================= */
-    function dspChartingCore(samples, sampleRate, isStem, reportProgress) {
+    // Generator form: yields between small slices of work so the main-thread fallback can be
+    // chunked with setTimeout. dspChartingCore() below drives it synchronously (Worker path).
+    function* dspChartingSteps(samples, sampleRate, isStem, reportProgress) {
       const duration = samples.length / sampleRate;
 
       // Scale FFT size to actual sample rate (~46ms window / ~11.6ms hop)
@@ -1822,6 +1960,7 @@
         if (m % progressStep === 0 && reportProgress) {
           reportProgress('Computing guitar-band FFT & spectral novelty...', 25 + (m / numFrames) * 35);
         }
+        if ((m & 63) === 63) yield;
       }
 
       // Wall-of-sound safe noise gate: use P05 capped at 8% of P90 so continuous distorted guitar is NEVER gated out
@@ -1882,6 +2021,7 @@
         const med = sub[len >> 1];
         const mean = sum / len;
         localBase[m] = 0.72 * med + 0.28 * mean;
+        if ((m & 1023) === 1023) yield;
       }
 
       // Baseline-subtracted prominence so compressed tracks stay super responsive
@@ -2002,7 +2142,7 @@
       }
 
       // Self-calibrating peak picker for both clean riffs and compressed distorted guitar stems
-      function pickOnsets(cfg) {
+      function* pickOnsets(cfg) {
         const minGapFrames = Math.max(2, Math.round(cfg.minGapSec / frameDur));
         const attackTimeAlign = (0.64 * fftSize) / sampleRate;
 
@@ -2098,10 +2238,12 @@
           if (chosen.length > picked.length) picked = chosen;
         }
 
-        return picked.map(ev => {
+        const out = [];
+        for (let i = 0; i < picked.length; i++) {
+          const ev = picked[i];
           const yin = estimateYinPitch(ev.time);
           const fIdx = Math.min(numFrames - 1, ev.frame + 2);
-          return {
+          out.push({
             frame: ev.frame,
             time: ev.time,
             strength: ev.strength,
@@ -2110,8 +2252,10 @@
             pitchConf: yin.confidence,
             centroidMidi: centroidMidi[fIdx],
             spread: spreadArr[fIdx]
-          };
-        });
+          });
+          if ((i & 15) === 15) yield;
+        }
+        return out;
       }
 
       // Relative phrase-contour lane mapping (Lanes 0..3) + sustain detection + chords
@@ -2321,10 +2465,11 @@
         }
       };
 
-      const expertEvents = pickOnsets(profiles.expert);
+      yield;
+      const expertEvents = yield* pickOnsets(profiles.expert);
       if (reportProgress) reportProgress('Building Expert, Hard & Novice charts...', 88);
-      const hardEvents = pickOnsets(profiles.hard);
-      const noviceEvents = pickOnsets(profiles.novice);
+      const hardEvents = yield* pickOnsets(profiles.hard);
+      const noviceEvents = yield* pickOnsets(profiles.novice);
 
       const charts = {
         novice: buildDifficultyChart(noviceEvents, 'novice'),
@@ -2342,31 +2487,77 @@
       };
     }
 
-    // Inline Blob Web Worker wrapper with graceful chunked main-thread fallback
+    // Synchronous driver (used inside the Worker, where blocking is fine)
+    function dspChartingCore(samples, sampleRate, isStem, reportProgress) {
+      const it = dspChartingSteps(samples, sampleRate, isStem, reportProgress);
+      let r = it.next();
+      while (!r.done) r = it.next();
+      return r.value;
+    }
+
+    // Inline Blob Web Worker wrapper with graceful chunked main-thread fallback.
+    // The samples buffer is only transferred AFTER the worker reports 'ready', so a worker that
+    // fails to boot (CSP / blob: restrictions) falls back with the samples still intact instead
+    // of charting a detached, zero-length array.
     function runAutoCharter(monoSamples, sampleRate, isStem, onProgress) {
       return new Promise((resolve, reject) => {
         let settled = false;
         let worker = null;
         let workerUrl = null;
+        let transferred = false;
+        let fallbackStarted = false;
+        let readyTimer = null;
 
-        const runFallback = () => {
+        const cleanup = () => {
+          clearTimeout(readyTimer);
+          if (worker) { try { worker.terminate(); } catch (_) {} worker = null; }
+          if (workerUrl) { try { URL.revokeObjectURL(workerUrl); } catch (_) {} workerUrl = null; }
+        };
+
+        const finish = (fn, val) => {
           if (settled) return;
+          settled = true;
+          cleanup();
+          fn(val);
+        };
+
+        // Chunked main-thread fallback: ~14ms slices so iOS keeps painting progress & stays responsive
+        const runFallback = () => {
+          cleanup();
+          if (settled || fallbackStarted) return;
+          fallbackStarted = true;
           if (onProgress) onProgress('Running DSP on main thread...', 26);
-          setTimeout(() => {
+          let it;
+          try {
+            it = dspChartingSteps(monoSamples, sampleRate, isStem, onProgress);
+          } catch (err) {
+            finish(reject, err);
+            return;
+          }
+          const pump = () => {
+            if (settled) return;
             try {
-              const result = dspChartingCore(monoSamples, sampleRate, isStem, onProgress);
-              settled = true;
-              resolve(result);
+              const sliceEnd = performance.now() + 14;
+              do {
+                const r = it.next();
+                if (r.done) {
+                  finish(resolve, r.value);
+                  return;
+                }
+              } while (performance.now() < sliceEnd);
             } catch (err) {
-              settled = true;
-              reject(err);
+              finish(reject, err);
+              return;
             }
-          }, 30);
+            setTimeout(pump, 0);
+          };
+          setTimeout(pump, 30);
         };
 
         try {
           const workerSource = `
             'use strict';
+            const dspChartingSteps = ${dspChartingSteps.toString()};
             const dspChartingCore = ${dspChartingCore.toString()};
             self.onmessage = function(e) {
               try {
@@ -2379,41 +2570,46 @@
                 self.postMessage({ type: 'error', message: err && err.message ? err.message : 'DSP Worker failed' });
               }
             };
+            self.postMessage({ type: 'ready' });
           `;
           const blob = new Blob([workerSource], { type: 'application/javascript' });
           workerUrl = URL.createObjectURL(blob);
           worker = new Worker(workerUrl);
 
-          const cleanup = () => {
-            if (worker) { worker.terminate(); worker = null; }
-            if (workerUrl) { URL.revokeObjectURL(workerUrl); workerUrl = null; }
-          };
-
           worker.onmessage = (e) => {
-            const msg = e.data;
-            if (msg.type === 'progress') {
+            const msg = e.data || {};
+            if (msg.type === 'ready') {
+              if (transferred || fallbackStarted || settled || !worker) return;
+              clearTimeout(readyTimer);
+              transferred = true;
+              // Zero-copy Transferable transfer of the mono Float32Array buffer
+              worker.postMessage(
+                { samples: monoSamples, sampleRate, isStem },
+                [monoSamples.buffer]
+              );
+            } else if (msg.type === 'progress') {
               if (onProgress) onProgress(msg.stage, msg.pct);
             } else if (msg.type === 'done') {
-              cleanup();
-              settled = true;
-              resolve(msg.result);
+              finish(resolve, msg.result);
             } else if (msg.type === 'error') {
-              cleanup();
-              settled = true;
-              reject(new Error(msg.message));
+              finish(reject, new Error(msg.message));
             }
           };
 
-          worker.onerror = () => {
-            cleanup();
-            runFallback();
+          worker.onerror = (ev) => {
+            if (ev && typeof ev.preventDefault === 'function') ev.preventDefault();
+            if (!transferred) {
+              runFallback();
+            } else {
+              // Samples now live in the dead worker: fail loudly rather than save an empty chart
+              finish(reject, new Error('DSP worker stopped unexpectedly (likely low memory). Please try again.'));
+            }
           };
 
-          // Zero-copy Transferable transfer of the mono Float32Array buffer
-          worker.postMessage(
-            { samples: monoSamples, sampleRate, isStem },
-            [monoSamples.buffer]
-          );
+          // Worker never booted (blocked blob: URL): fall back with the untouched samples
+          readyTimer = setTimeout(() => {
+            if (!transferred) runFallback();
+          }, 4000);
         } catch (_) {
           runFallback();
         }
@@ -2754,9 +2950,13 @@
     const canvas = document.getElementById('game-canvas');
     const ctx = canvas.getContext('2d', { alpha: false });
 
+    const COUNTDOWN_SEC = 1.95;      // 3 beats x 0.65s
+    const AUDIO_START_LEAD = 0.025;  // schedule the source this far ahead of the countdown end
+
     const game = {
       active: false,
       paused: false,
+      loading: false,
       inCountdown: false,
       countdownValue: 3,
       countdownEndPerf: 0,
@@ -2765,11 +2965,15 @@
       notes: [],
       lookahead: 2.05,
       playbackBuffer: null,
+      playbackSongId: null,
+      songDuration: 0,
       audioSource: null,
       audioStartCtxTime: 0,
-      audioStartOffset: 0,
-      pausedSongTime: 0,
-      songTime: 0,
+      audioStartOffset: 0,   // playback-buffer position (s) the current/next source starts from
+      pausedAudioPos: 0,     // exact playback-buffer position captured at pause
+      songTime: 0,           // chart clock = buffer position - audio offset
+      canvasRect: null,
+      hudCache: { score: '', acc: '', timer: '' },
       rafId: null,
       lastFramePerf: 0,
       w: 390,
@@ -2831,6 +3035,7 @@
 
     function resizeCanvas() {
       const rect = canvas.parentElement.getBoundingClientRect();
+      game.canvasRect = canvas.getBoundingClientRect();
       game.w = Math.max(300, rect.width);
       game.h = Math.max(480, rect.height);
       game.dpr = Math.min(window.devicePixelRatio || 1, 3);
@@ -2878,11 +3083,42 @@
       return ((game.perfects + game.goods * 0.72) / game.judgedCount) * 100;
     }
 
+    // Only touch the DOM when text changes (avoids per-frame backdrop-filter repaints on iPhone)
     function updateHudDom() {
-      document.getElementById('hud-score').textContent = Math.floor(game.score).toLocaleString();
-      document.getElementById('hud-acc').textContent = `${getAccuracyPercent().toFixed(1)}%`;
-      const rem = game.song ? Math.max(0, game.song.duration - Math.max(0, game.songTime)) : 0;
-      document.getElementById('hud-timer').textContent = formatMMSS(rem);
+      const c = game.hudCache;
+      const score = Math.floor(game.score).toLocaleString();
+      const acc = `${getAccuracyPercent().toFixed(1)}%`;
+      const rem = game.song ? Math.max(0, game.songDuration - Math.max(0, game.songTime)) : 0;
+      const timer = formatMMSS(rem);
+      if (score !== c.score) { c.score = score; document.getElementById('hud-score').textContent = score; }
+      if (acc !== c.acc) { c.acc = acc; document.getElementById('hud-acc').textContent = acc; }
+      if (timer !== c.timer) { c.timer = timer; document.getElementById('hud-timer').textContent = timer; }
+    }
+
+    function getAudioOffsetSec() {
+      return appState.audioOffsetMs / 1000;
+    }
+
+    // Exact playback-buffer position right now (works mid-countdown and with a frozen/interrupted context)
+    function getCurrentAudioPos() {
+      if (game.inCountdown || !game.audioSource || !appState.audioCtx) return game.audioStartOffset;
+      const elapsed = Math.max(0, appState.audioCtx.currentTime - game.audioStartCtxTime);
+      return game.audioStartOffset + elapsed;
+    }
+
+    // Sustains can't survive a pause (all pointers are dropped): end them quietly, no combo penalty
+    function releaseAllHeldInput() {
+      game.pointerToLane.clear();
+      heldKeys.clear();
+      game.laneHeldCounts = [0, 0, 0, 0];
+      for (let l = 0; l < 4; l++) {
+        const sus = game.activeSustains[l];
+        if (sus) {
+          sus.holding = false;
+          if (!sus.sustainDone) sus.sustainBroken = true;
+        }
+        game.activeSustains[l] = null;
+      }
     }
 
     function triggerJudgment(type) {
@@ -2927,23 +3163,65 @@
       }
     }
 
+    function sanitizeChart(rawChart) {
+      // Validate & sort so the time-ordered early-exit loops and LANE_COLORS lookups never break
+      const valid = [];
+      for (const n of rawChart) {
+        if (!n || !Number.isFinite(n.time)) continue;
+        const lane = Math.round(n.lane);
+        if (!(lane >= 0 && lane <= 3)) continue;
+        valid.push({ time: n.time, lane, duration: Number.isFinite(n.duration) && n.duration > 0 ? n.duration : 0 });
+      }
+      valid.sort((a, b) => (a.time - b.time) || (a.lane - b.lane));
+      return valid;
+    }
+
     async function startSong(song, difficulty) {
+      if (game.loading) return;
+      if (appState.heavyTask) {
+        showToast(heavyTaskBusyMessage());
+        return;
+      }
+      game.loading = true;
       try {
-        const ctxAudio = getAudioContext();
-        showLoading('Loading Track...', 'Decoding full song for playback');
-        const decoded = await decodeForPlayback(song.fullAudio);
+        // Synchronous inside the Play / Restart / Play Again tap: creates or resumes the context
+        getAudioContext();
+
+        // Freeze any previous run (Restart from Pause) before awaiting anything
+        game.active = false;
+        game.inCountdown = false;
+        stopPlaybackSource();
+        if (game.rafId) cancelAnimationFrame(game.rafId);
+        game.rafId = null;
+
+        let decoded = null;
+        if (game.playbackBuffer && game.playbackSongId === song.id) {
+          // Restart: reuse the already-decoded buffer (no second full-song decode in RAM)
+          decoded = game.playbackBuffer;
+        } else {
+          // Drop any previous buffer BEFORE decoding so two decoded songs never coexist
+          game.playbackBuffer = null;
+          game.playbackSongId = null;
+          showLoading('Loading Track...', 'Decoding full song for playback');
+          decoded = await decodeForPlayback(song.fullAudio);
+        }
         hideLoading();
 
         const rawChart = (song.charts && song.charts[difficulty]) ? song.charts[difficulty] : [];
+        const chart = sanitizeChart(rawChart);
         game.song = song;
         game.difficulty = difficulty;
         game.lookahead = (LOOKAHEAD_BY_DIFF[difficulty] || 2.05) / Math.max(0.5, appState.noteSpeed);
         game.playbackBuffer = decoded;
-        game.notes = rawChart.map((n, idx) => ({
+        game.playbackSongId = song.id;
+        // End on what the player actually hears (a stem can differ in length from the full mix)
+        const lastNoteEnd = chart.length ? chart[chart.length - 1].time + chart[chart.length - 1].duration : 0;
+        game.songDuration = Math.max(decoded.duration || song.duration || 0, lastNoteEnd + 0.3);
+        game.notes = chart.map((n, idx) => ({
           id: idx,
           time: n.time,
           lane: n.lane,
-          duration: n.duration || 0,
+          duration: n.duration,
           hit: false,
           missed: false,
           holding: false,
@@ -2959,21 +3237,21 @@
         game.misses = 0;
         game.judgedCount = 0;
         game.particles = [];
-        game.pointerToLane.clear();
-        game.laneHeldCounts = [0, 0, 0, 0];
+        releaseAllHeldInput();
         game.laneFlash = [0, 0, 0, 0];
         game.stringShake = [0, 0, 0, 0];
-        game.activeSustains = [null, null, null, null];
         game.judgment.age = 99;
+        game.hudCache = { score: '', acc: '', timer: '' };
         game.paused = false;
         game.active = true;
-        game.songTime = -1.95;
+        game.pausedAudioPos = 0;
 
         if (!game.woodPatternCanvas) game.woodPatternCanvas = createWoodGrainTexture();
 
+        document.getElementById('overlay-pause').classList.remove('visible');
+        document.getElementById('overlay-results').classList.remove('visible');
         switchScreen('screen-play');
         resizeCanvas();
-        updateHudDom();
 
         // Intro semi-transparent blue ribbon
         const ribbon = document.getElementById('intro-ribbon');
@@ -2984,25 +3262,34 @@
         clearTimeout(game.introRibbonTimer);
         game.introRibbonTimer = setTimeout(() => ribbon.classList.remove('visible'), 2300);
 
-        if (ctxAudio.state === 'suspended') await ctxAudio.resume();
         beginCountdownAndPlay(0);
+        updateHudDom();
+
+        // Screen locked / app switched while the track was decoding: wait in the Pause menu
+        if (document.hidden) pauseGame();
       } catch (err) {
         hideLoading();
-        showToast(`Could not play song: ${err.message || err}`);
+        // Never strand the player on a frozen gameplay screen (e.g. Restart decode failure)
+        if (document.getElementById('screen-play').classList.contains('active')) {
+          exitGameplay();
+        }
+        showToast(`Could not play song: ${(err && err.message) || err}`, 3600);
+      } finally {
+        game.loading = false;
       }
     }
 
-    function beginCountdownAndPlay(resumeOffsetSec) {
+    function beginCountdownAndPlay(resumeAudioPos) {
       stopPlaybackSource();
       game.paused = false;
       game.inCountdown = true;
-      game.audioStartOffset = resumeOffsetSec;
+      game.audioStartOffset = Math.max(0, resumeAudioPos);
       game.countdownValue = 3;
 
-      const countdownDuration = 1.95; // 3 beats x 0.65s
       const nowPerf = performance.now();
-      game.countdownEndPerf = nowPerf + countdownDuration * 1000;
-      game.songTime = resumeOffsetSec - countdownDuration;
+      game.countdownEndPerf = nowPerf + COUNTDOWN_SEC * 1000;
+      // Same formula as the live clock, so there is no jump when the audio source takes over
+      game.songTime = game.audioStartOffset - COUNTDOWN_SEC - getAudioOffsetSec();
       game.lastFramePerf = nowPerf;
 
       playCountdownTick(false);
@@ -3011,29 +3298,41 @@
       game.rafId = requestAnimationFrame(gameLoop);
     }
 
-    function launchAudioFromOffset(offsetSec) {
-      const ctxAudio = getAudioContext();
+    // Starts a fresh AudioBufferSourceNode at exactly `offsetSec` into the buffer, `delaySec` from now
+    function launchAudioFromOffset(offsetSec, delaySec) {
+      const ctxAudio = appState.audioCtx;
       stopPlaybackSource();
+      game.inCountdown = false;
+      if (!ctxAudio || !game.playbackBuffer) return;
+      const bufDur = game.playbackBuffer.duration;
+      const startOffset = Math.max(0, Math.min(offsetSec, Math.max(0, bufDur - 0.001)));
+
       const src = ctxAudio.createBufferSource();
       src.buffer = game.playbackBuffer;
       src.connect(ctxAudio.destination);
 
-      const startAt = ctxAudio.currentTime + 0.025;
-      src.start(startAt, Math.max(0, offsetSec));
-      game.audioSource = src;
+      const startAt = ctxAudio.currentTime + Math.max(0, delaySec || 0);
+      // Set the clock anchors first so the chart keeps running in sync even if start() throws
       game.audioStartCtxTime = startAt;
       game.audioStartOffset = offsetSec;
-      game.inCountdown = false;
+      try {
+        src.start(startAt, startOffset);
+        game.audioSource = src;
+      } catch (_) {
+        try { src.disconnect(); } catch (__) {}
+      }
       playCountdownTick(true);
     }
 
     function pauseGame() {
       if (!game.active || game.paused) return;
+      // Capture the exact buffer position BEFORE stopping the source (countdown-safe, offset-free)
+      const bufDur = game.playbackBuffer ? game.playbackBuffer.duration : Infinity;
+      game.pausedAudioPos = Math.max(0, Math.min(getCurrentAudioPos(), bufDur));
       game.paused = true;
-      game.pausedSongTime = Math.max(0, game.songTime);
+      game.inCountdown = false;
       stopPlaybackSource();
-      game.pointerToLane.clear();
-      game.laneHeldCounts = [0, 0, 0, 0];
+      releaseAllHeldInput();
       if (game.rafId) cancelAnimationFrame(game.rafId);
       game.rafId = null;
 
@@ -3044,9 +3343,11 @@
 
     function resumeGame() {
       if (!game.active || !game.paused) return;
+      // Direct tap: resume a suspended/interrupted context synchronously (NotAllowedError-safe)
+      try { getAudioContext(); } catch (_) { /* surfaced on launch */ }
       game.lookahead = (LOOKAHEAD_BY_DIFF[game.difficulty] || 2.05) / Math.max(0.5, appState.noteSpeed);
       document.getElementById('overlay-pause').classList.remove('visible');
-      beginCountdownAndPlay(game.pausedSongTime);
+      beginCountdownAndPlay(game.pausedAudioPos);
     }
 
     function exitGameplay() {
@@ -3059,10 +3360,11 @@
 
       // Release decoded playback AudioBuffer immediately on exit
       game.playbackBuffer = null;
+      game.playbackSongId = null;
       game.notes = [];
       game.particles = [];
-      game.pointerToLane.clear();
-      game.laneHeldCounts = [0, 0, 0, 0];
+      releaseAllHeldInput();
+      clearTimeout(game.introRibbonTimer);
 
       document.getElementById('overlay-pause').classList.remove('visible');
       document.getElementById('overlay-results').classList.remove('visible');
@@ -3073,9 +3375,15 @@
 
     async function finishSong() {
       game.active = false;
+      game.inCountdown = false;
       stopPlaybackSource();
+      releaseAllHeldInput();
       if (game.rafId) cancelAnimationFrame(game.rafId);
       game.rafId = null;
+
+      // Release AudioBuffer on finish (Play Again re-decodes)
+      game.playbackBuffer = null;
+      game.playbackSongId = null;
 
       const finalScore = Math.floor(game.score);
       const finalAcc = Number(getAccuracyPercent().toFixed(1));
@@ -3095,11 +3403,11 @@
         st.bestAcc = Math.max(st.bestAcc || 0, finalAcc);
         st.maxStreak = Math.max(st.maxStreak || 0, finalStreak);
         game.song.stats[game.difficulty] = st;
-        await dbSaveSong(game.song);
+        const saveRes = await dbSaveSong(game.song);
+        if (!saveRes.persisted && saveRes.quota) {
+          showToast('Storage full: this high score is kept for this session only.', 3600);
+        }
       }
-
-      // Release AudioBuffer on finish
-      game.playbackBuffer = null;
 
       let grade = 'C';
       if (finalAcc >= 96) grade = 'S';
@@ -3127,7 +3435,9 @@
       updateHudDom();
     }
 
-    function handleLanePress(lane) {
+    // fromSlide: a finger slid into this lane. It may hit a note inside the GOOD window but is
+    // never penalised as a stray/early tap (sliding across empty lanes must not break combo).
+    function handleLanePress(lane, fromSlide) {
       game.laneFlash[lane] = 1.0;
       if (!game.active || game.paused || game.inCountdown) return;
 
@@ -3146,6 +3456,8 @@
           bestNote = n;
         }
       }
+
+      if (fromSlide && (!bestNote || bestAbs > TIMING.GOOD)) return;
 
       if (!bestNote) {
         // Stray tap with no note nearby: gentle miss feedback & combo break
@@ -3177,6 +3489,12 @@
 
         game.stringShake[lane] = 1.0;
         if (bestNote.duration > 0) {
+          // A still-tracked sustain in this lane must not be orphaned in the 'holding' state
+          const prev = game.activeSustains[lane];
+          if (prev && prev !== bestNote) {
+            prev.holding = false;
+            prev.sustainDone = true;
+          }
           bestNote.holding = true;
           game.activeSustains[lane] = bestNote;
         }
@@ -3207,38 +3525,82 @@
     }
 
     // Multi-touch PointerEvents mapped across the entire lower fretboard down to the bottom screen edge
-    function getLaneFromClientX(clientX) {
-      const rect = canvas.getBoundingClientRect();
+    // currentLane (optional) adds hysteresis so a held sustain doesn't drop on thumb jitter at a boundary.
+    function getLaneFromClientX(clientX, currentLane) {
+      const rect = game.canvasRect || canvas.getBoundingClientRect();
       const x = clientX - rect.left;
       const laneW = rect.width / 4;
-      return Math.max(0, Math.min(3, Math.floor(x / laneW)));
+      let lane = Math.max(0, Math.min(3, Math.floor(x / laneW)));
+      if (currentLane !== undefined && lane !== currentLane) {
+        const margin = laneW * 0.22;
+        if (x >= currentLane * laneW - margin && x < (currentLane + 1) * laneW + margin) {
+          lane = currentLane;
+        }
+      }
+      return lane;
+    }
+
+    function pressPointerLane(lane, fromSlide) {
+      game.laneHeldCounts[lane]++;
+      handleLanePress(lane, fromSlide);
+    }
+
+    function releasePointerLane(lane) {
+      game.laneHeldCounts[lane] = Math.max(0, game.laneHeldCounts[lane] - 1);
+      if (game.laneHeldCounts[lane] === 0) {
+        handleLaneRelease(lane);
+      }
     }
 
     canvas.addEventListener('pointerdown', (e) => {
       if (!game.active || game.paused) return;
       e.preventDefault();
+      if (game.pointerToLane.has(e.pointerId)) {
+        // Duplicate pointerdown for a live pointer (no matching up was delivered): release it first
+        releasePointerLane(game.pointerToLane.get(e.pointerId));
+        game.pointerToLane.delete(e.pointerId);
+      }
       if (canvas.setPointerCapture) {
         try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
       }
       const lane = getLaneFromClientX(e.clientX);
       game.pointerToLane.set(e.pointerId, lane);
-      game.laneHeldCounts[lane]++;
-      handleLanePress(lane);
+      pressPointerLane(lane, false);
+    }, { passive: false });
+
+    // Sliding a thumb across lanes moves the held button with it (no stuck receptor left behind)
+    canvas.addEventListener('pointermove', (e) => {
+      if (!game.pointerToLane.has(e.pointerId)) return;
+      if (!game.active || game.paused) return;
+      const oldLane = game.pointerToLane.get(e.pointerId);
+      const newLane = getLaneFromClientX(e.clientX, oldLane);
+      if (newLane === oldLane) return;
+      e.preventDefault();
+      game.pointerToLane.set(e.pointerId, newLane);
+      releasePointerLane(oldLane);
+      pressPointerLane(newLane, true);
     }, { passive: false });
 
     const releasePointer = (e) => {
       if (!game.pointerToLane.has(e.pointerId)) return;
-      e.preventDefault();
+      if (e.cancelable) e.preventDefault();
       const lane = game.pointerToLane.get(e.pointerId);
       game.pointerToLane.delete(e.pointerId);
-      game.laneHeldCounts[lane] = Math.max(0, game.laneHeldCounts[lane] - 1);
-      if (game.laneHeldCounts[lane] === 0) {
-        handleLaneRelease(lane);
-      }
+      releasePointerLane(lane);
     };
 
     canvas.addEventListener('pointerup', releasePointer, { passive: false });
     canvas.addEventListener('pointercancel', releasePointer, { passive: false });
+    canvas.addEventListener('lostpointercapture', releasePointer);
+    // Safety net: if capture failed, a finger lifted over the HUD / outside the canvas still releases
+    window.addEventListener('pointerup', releasePointer, { passive: false });
+    window.addEventListener('pointercancel', releasePointer, { passive: false });
+
+    // iOS: suppress long-press loupe / text-selection / callout and double-tap on the highway.
+    // Pointer events still fire; only legacy touch defaults are cancelled.
+    canvas.addEventListener('touchstart', (e) => { if (e.cancelable) e.preventDefault(); }, { passive: false });
+    canvas.addEventListener('touchmove', (e) => { if (e.cancelable) e.preventDefault(); }, { passive: false });
+    canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 
     // Optional desktop keyboard support (D F J K) for testing in desktop preview
     const KEY_TO_LANE = { KeyD: 0, KeyF: 1, KeyJ: 2, KeyK: 3, Digit1: 0, Digit2: 1, Digit3: 2, Digit4: 3 };
@@ -3271,7 +3633,9 @@
       const dtFrame = Math.min(0.05, Math.max(0.001, (nowPerf - game.lastFramePerf) / 1000));
       game.lastFramePerf = nowPerf;
 
-      // Update song clock strictly locked to AudioContext.currentTime
+      // Update song clock strictly locked to AudioContext.currentTime.
+      // Chart clock = playback-buffer position - audio offset, in BOTH phases, so the countdown hands
+      // over to the audio clock with no jump and Pause/Resume restarts at the exact buffer position.
       if (game.inCountdown) {
         const remSec = (game.countdownEndPerf - nowPerf) / 1000;
         const nextNum = Math.ceil(remSec / 0.65);
@@ -3279,14 +3643,26 @@
           game.countdownValue = nextNum;
           playCountdownTick(false);
         }
-        game.songTime = game.audioStartOffset - Math.max(0, remSec);
-        if (remSec <= 0) {
-          launchAudioFromOffset(game.audioStartOffset);
+        game.songTime = game.audioStartOffset - Math.max(0, remSec) - getAudioOffsetSec();
+        if (remSec <= AUDIO_START_LEAD) {
+          const ac = appState.audioCtx;
+          if (!ac || ac.state !== 'running') {
+            // Context still locked/interrupted: wait in Pause so the next tap can resume it
+            pauseGame();
+            showToast('Tap Resume to start audio.', 2600);
+            return;
+          }
+          // Schedule the source to begin exactly when the countdown reaches zero
+          launchAudioFromOffset(game.audioStartOffset, Math.max(0, remSec));
         }
       } else {
-        const ctxAudio = getAudioContext();
-        const offsetSec = appState.audioOffsetMs / 1000;
-        game.songTime = game.audioStartOffset + (ctxAudio.currentTime - game.audioStartCtxTime) - offsetSec;
+        const ctxAudio = appState.audioCtx;
+        if (!ctxAudio || ctxAudio.state !== 'running') {
+          // currentTime is frozen (interrupted / suspended): freeze in Pause instead of drifting
+          pauseGame();
+          return;
+        }
+        game.songTime = game.audioStartOffset + (ctxAudio.currentTime - game.audioStartCtxTime) - getAudioOffsetSec();
 
         // Check passed missed notes
         for (let i = 0; i < game.notes.length; i++) {
@@ -3316,7 +3692,7 @@
 
         updateHudDom();
 
-        if (game.song && game.songTime >= game.song.duration + 0.45) {
+        if (game.song && game.songTime >= game.songDuration + 0.45) {
           finishSong();
           return;
         }
@@ -3947,13 +4323,22 @@
     }
 
     async function rechartSavedSong(song) {
+      if (appState.heavyTask) {
+        showToast(heavyTaskBusyMessage());
+        return;
+      }
+      appState.heavyTask = 'rechart';
       try {
         showLoading('Re-Charting Song...', 'Decoding stored analysis track (low-RAM)');
-        const analysisBlob = song.hasStem && song.stemAudio ? song.stemAudio : song.fullAudio;
-        const decoded = await decodeMonoForAnalysis(analysisBlob, (stage, pct) => {
+        // Only use the stem profile when the stem bytes really exist; the demo is a clean guitar-only
+        // riff that was originally charted with the stem profile, so keep that for consistency.
+        const useStem = !!(song.hasStem && song.stemAudio);
+        const analysisAudio = useStem ? song.stemAudio : song.fullAudio;
+        // decodeMonoForAnalysis works on a .slice(0) copy: the stored ArrayBuffer is never detached
+        const decoded = await decodeMonoForAnalysis(analysisAudio, (stage, pct) => {
           showLoading(`Re-Charting (${Math.round(pct)}%)`, stage);
         });
-        const chartData = await runAutoCharter(decoded.samples, decoded.sampleRate, !!song.hasStem, (stage, pct) => {
+        const chartData = await runAutoCharter(decoded.samples, decoded.sampleRate, useStem || !!song.isDemo, (stage, pct) => {
           showLoading(`Re-Charting (${Math.round(pct)}%)`, stage);
         });
 
@@ -3962,13 +4347,19 @@
         song.duration = chartData.duration;
         song.charts = chartData.charts;
 
-        await dbSaveSong(song);
+        const saveRes = await dbSaveSong(song);
         hideLoading();
         renderLibrary();
-        showToast(`Re-charted "${song.title}" (${chartData.charts.expert.length} Expert notes)!`);
+        if (saveRes.persisted) {
+          showToast(`Re-charted "${song.title}" (${chartData.charts.expert.length} Expert notes)!`);
+        } else {
+          showToast(describeSaveFailure(saveRes, song.title), 5200);
+        }
       } catch (err) {
         hideLoading();
-        showToast(`Re-chart failed: ${err.message || err}`);
+        showToast(`Re-chart failed: ${(err && err.message) || err}`, 3600);
+      } finally {
+        appState.heavyTask = null;
       }
     }
 
@@ -4011,6 +4402,10 @@
     });
 
     document.getElementById('btn-analyze-save').addEventListener('click', async () => {
+      if (appState.heavyTask) {
+        showToast(heavyTaskBusyMessage());
+        return;
+      }
       if (!selectedFullFile) {
         showToast('Please select a Full Song audio file first.');
         return;
@@ -4034,6 +4429,7 @@
       btn.disabled = true;
       pBox.classList.add('visible');
       updateProg('Preparing sequential low-RAM decode...', 2);
+      appState.heavyTask = 'analyze';
 
       try {
         // Strictly sequential: decode ONLY the analysis file (Stem if provided, else Full Song)
@@ -4067,17 +4463,25 @@
           createdAt: Date.now()
         };
 
-        await dbSaveSong(newSong);
+        const saveRes = await dbSaveSong(newSong);
         appState.songs.push(newSong);
         appState.selectedDiffBySong.set(newSong.id, 'hard');
+        appState.heavyTask = null;
         resetAddForm();
         switchScreen('screen-library');
         renderLibrary();
-        showToast(`Saved "${title}" (${chartData.charts.hard.length} Hard / ${chartData.charts.expert.length} Expert notes)!`);
+        if (saveRes.persisted) {
+          showToast(`Saved "${title}" (${chartData.charts.hard.length} Hard / ${chartData.charts.expert.length} Expert notes)!`);
+        } else {
+          showToast(describeSaveFailure(saveRes, title), 5200);
+        }
       } catch (err) {
+        const msg = (err && err.message) || String(err);
         btn.disabled = false;
-        updateProg(`Error: ${err.message || err}`, 0);
-        showToast(`Analysis failed: ${err.message || err}`, 3600);
+        updateProg(`Error: ${msg}`, 0);
+        showToast(`Analysis failed: ${msg}`, 3600);
+      } finally {
+        appState.heavyTask = null;
       }
     });
 
@@ -4094,6 +4498,9 @@
       const rerunBtn = document.getElementById('btn-rerun-bench');
 
       overlay.classList.add('visible');
+      // Closing the modal doesn't cancel a run: reopening must not start a second concurrent run
+      if (appState.benchRunning) return;
+      appState.benchRunning = true;
       progBox.classList.add('visible');
       resBox.style.display = 'none';
       rerunBtn.disabled = true;
@@ -4145,8 +4552,10 @@
         progBox.classList.remove('visible');
         resBox.style.display = 'flex';
       } catch (err) {
-        showToast(`Benchmark error: ${err.message || err}`);
+        setP(`Benchmark error: ${(err && err.message) || err}`, 0);
+        showToast(`Benchmark error: ${(err && err.message) || err}`);
       } finally {
+        appState.benchRunning = false;
         rerunBtn.disabled = false;
       }
     }
@@ -4208,7 +4617,8 @@
 
       // Navigation & modals
       document.getElementById('btn-open-add').addEventListener('click', () => {
-        resetAddForm();
+        // Keep the in-flight analysis' progress & disabled button instead of re-arming the form
+        if (appState.heavyTask !== 'analyze') resetAddForm();
         switchScreen('screen-add');
       });
       document.getElementById('btn-back-lib').addEventListener('click', () => switchScreen('screen-library'));
@@ -4246,26 +4656,44 @@
       document.getElementById('btn-res-lib').addEventListener('click', exitGameplay);
 
       window.addEventListener('resize', () => {
-        if (game.active) resizeCanvas();
+        if (!game.active) return;
+        resizeCanvas();
+        // Resizing clears the canvas; repaint so rotating while paused doesn't leave it black
+        if (game.paused) renderFrame(performance.now());
       });
 
-      // Pause cleanly if iOS switches apps/tabs
+      // Pause cleanly if iOS switches apps/tabs, locks the screen, or swipes the Home Screen app away
+      const pauseIfPlaying = () => {
+        if (game.active && !game.paused) pauseGame();
+      };
       document.addEventListener('visibilitychange', () => {
-        if (document.hidden && game.active && !game.paused) {
-          pauseGame();
-        }
+        if (document.hidden) pauseIfPlaying();
       });
+      window.addEventListener('pagehide', pauseIfPlaying);
 
       // Open IndexedDB, request persistent storage, and seed built-in Demo Rock Riff
       requestPersistentStorage();
-      appState.db = await openDB();
-      appState.songs = await dbGetAllSongs();
-      await ensureDemoSongInLibrary();
+      try {
+        appState.db = await openDB();
+        appState.dbLost = false;
+        appState.songs = await dbGetAllSongs();
+      } catch (err) {
+        appState.songs = [...appState.memoryFallbackSongs];
+      }
+      renderLibrary();
+      try {
+        await ensureDemoSongInLibrary();
+      } catch (err) {
+        showToast(`Demo riff unavailable: ${(err && err.message) || err}`);
+      }
       renderLibrary();
     }
 
     window.onload = function () {
-      initApp();
+      initApp().catch((err) => {
+        renderLibrary();
+        showToast(`Startup error: ${(err && err.message) || err}`, 4000);
+      });
     };
   </script>
 </body>

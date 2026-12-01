@@ -422,7 +422,7 @@
 
     .diff-pills {
       display: grid;
-      grid-template-columns: repeat(3, 1fr);
+      grid-template-columns: repeat(4, 1fr);
       gap: 6px;
       background: rgba(0, 0, 0, 0.32);
       padding: 4px;
@@ -441,7 +441,13 @@
       transition: all 0.15s ease;
     }
 
-    .diff-pill.active[data-diff="novice"] {
+    .diff-pill.active[data-diff="medium"] {
+      background: rgba(34, 150, 255, 0.24);
+      color: #8fd0ff;
+      box-shadow: inset 0 0 0 1px rgba(34, 150, 255, 0.55);
+    }
+
+    .diff-pill.active[data-diff="easy"] {
       background: rgba(31, 232, 106, 0.22);
       color: #7effad;
       box-shadow: inset 0 0 0 1px rgba(31, 232, 106, 0.5);
@@ -1303,12 +1309,43 @@
       SUSTAIN_GRACE: 0.125  // Releasing within 125ms of tail end completes cleanly
     };
 
-    // Authentic GH3-calibrated highway visibility windows (seconds at 1.0x speed)
+    // GH3-style highway visibility windows (seconds at 1.0x speed): notes travel a little
+    // faster on every step up, like GH3. Easy/Hard/Expert keep their calibrated values.
     const LOOKAHEAD_BY_DIFF = {
-      novice: 2.45,
+      easy: 2.45,
+      medium: 2.25,
       hard: 2.05,
       expert: 1.75
     };
+
+    const DIFFICULTIES = ['easy', 'medium', 'hard', 'expert'];
+    const DIFF_LABELS = { easy: 'Easy', medium: 'Medium', hard: 'Hard', expert: 'Expert' };
+    const DEFAULT_DIFF = 'medium';
+    const CHART_VERSION = 2; // v2: Easy/Medium/Hard/Expert (v1: Novice/Hard/Expert)
+
+    function emptyStats() {
+      const st = {};
+      for (const d of DIFFICULTIES) st[d] = { highScore: 0, bestAcc: 0, maxStreak: 0 };
+      return st;
+    }
+
+    // v1 records: Novice -> Easy, v1 Hard (GH3-Medium density) -> Medium. The new Hard chart and
+    // the 3-lane Easy need a Re-Chart (stored audio), flagged with legacyCharts.
+    function migrateSongRecord(song) {
+      if (!song || song.chartVersion === CHART_VERSION) return song;
+      const ch = song.charts || {};
+      const st = song.stats || {};
+      const charts = { easy: ch.easy || ch.novice || [], medium: ch.medium || ch.hard || [], hard: [], expert: ch.expert || [] };
+      const stats = emptyStats();
+      if (st.novice || st.easy) stats.easy = st.easy || st.novice;
+      if (st.hard || st.medium) stats.medium = st.medium || st.hard;
+      if (st.expert) stats.expert = st.expert;
+      song.charts = charts;
+      song.stats = stats;
+      song.chartVersion = CHART_VERSION;
+      song.legacyCharts = true;
+      return song;
+    }
 
     const appState = {
       songs: [],
@@ -1807,7 +1844,7 @@
           bpm: 120,
           beatOffset: 0,
           duration,
-          charts: { novice: [], hard: [], expert: [] }
+          charts: { easy: [], medium: [], hard: [], expert: [] }
         };
       }
 
@@ -2288,8 +2325,9 @@
       }
 
       // Relative phrase-contour lane mapping (Lanes 0..3) + sustain detection + chords
-      function buildDifficultyChart(events, diffName) {
-        if (events.length === 0) return [];
+      // Relative phrase-contour lane mapping (computed once on the Expert onsets)
+      function computeLanes(events, topLane) {
+        if (events.length === 0) return new Int8Array(0);
 
         // Partition into musical phrases separated by > 0.65s gaps or 12-note windows
         const phrases = [];
@@ -2335,14 +2373,14 @@
           }
           const span = Math.max(2.0, maxC - minC);
 
-          let prevLane = Math.round(((contourVals[phrase[0]] - minC) / span) * 3);
-          prevLane = Math.max(0, Math.min(3, prevLane));
+          let prevLane = Math.round(((contourVals[phrase[0]] - minC) / span) * topLane);
+          prevLane = Math.max(0, Math.min(topLane, prevLane));
           const first = phrase[0];
           if (first > 0 && events[first].time - events[first - 1].time <= 0.65) {
             const cur = events[first], prev = events[first - 1];
             const delta = Math.min(cur.pitchConf, prev.pitchConf) >= 0.76
               ? cur.pitchMidi - prev.pitchMidi : 0.85 * (cur.centroidMidi - prev.centroidMidi);
-            prevLane = Math.max(0, Math.min(3, lanes[first - 1] + (Math.abs(delta) < 0.75 ? 0 : Math.sign(delta))));
+            prevLane = Math.max(0, Math.min(topLane, lanes[first - 1] + (Math.abs(delta) < 0.75 ? 0 : Math.sign(delta))));
           }
           lanes[phrase[0]] = prevLane;
 
@@ -2350,32 +2388,41 @@
             const idx = phrase[k];
             const prevIdx = phrase[k - 1];
             const delta = contourVals[idx] - contourVals[prevIdx];
-            const normTarget = Math.round(((contourVals[idx] - minC) / span) * 3);
+            const normTarget = Math.round(((contourVals[idx] - minC) / span) * topLane);
 
             let lane = prevLane;
             if (Math.abs(delta) < 0.75) {
               lane = prevLane;
             } else if (delta > 0) {
               const step = delta > 5.5 ? 2 : 1;
-              lane = Math.min(3, prevLane + step, Math.max(prevLane + 1, normTarget));
+              lane = Math.min(topLane, prevLane + step, Math.max(prevLane + 1, normTarget));
             } else {
               const step = delta < -5.5 ? 2 : 1;
               lane = Math.max(0, prevLane - step, Math.min(prevLane - 1, normTarget));
             }
 
             if (lane === prevLane && Math.abs(delta) >= 1.15) {
-              lane = delta > 0 ? Math.min(3, prevLane + 1) : Math.max(0, prevLane - 1);
+              lane = delta > 0 ? Math.min(topLane, prevLane + 1) : Math.max(0, prevLane - 1);
             }
 
             lanes[idx] = lane;
             prevLane = lane;
           }
         }
+        return lanes;
+      }
+
+      // laneArr: lanes for these events (lower difficulties reuse their Expert lanes, so fret
+      // shapes stay consistent across difficulties as in GH3)
+      function buildDifficultyChart(events, diffName, laneArr) {
+        if (events.length === 0) return [];
+        const lanes = laneArr;
 
         // Compute median energy & spread to identify strong power chords on Hard/Expert
         const sortedEnergy = events.map(e => e.energy).sort((a, b) => a - b);
         const energyP75 = sortedEnergy[Math.floor(sortedEnergy.length * 0.75)] || 0.05;
         const energyP60 = sortedEnergy[Math.floor(sortedEnergy.length * 0.60)] || 0.04;
+        const energyP68 = sortedEnergy[Math.floor(sortedEnergy.length * 0.68)] || 0.045;
         const sortedSpread = events.map(e => e.spread).sort((a, b) => a - b);
         const spreadP65 = sortedSpread[Math.floor(sortedSpread.length * 0.65)] || 6.0;
 
@@ -2423,14 +2470,15 @@
             duration: Math.round(sustainDur * 1000) / 1000
           });
 
-          // 2-note power chords on Hard (occasional) and Expert (riffs & power chords)
-          if (diffName !== 'novice') {
-            const minChordGap = diffName === 'expert' ? 0.30 : 0.72;
+          // 2-note power chords: none on Easy, occasional on Medium, more on Hard, riffs on Expert
+          if (diffName !== 'easy') {
+            const minChordGap = diffName === 'expert' ? 0.30 : (diffName === 'hard' ? 0.45 : 0.72);
             const isChordCandidate =
               (ev.time - lastChordTime >= minChordGap) &&
               (
                 (diffName === 'expert' && ev.energy >= energyP60 && (ev.pitchConf < 0.72 || ev.spread >= spreadP65 || sustainDur >= 0.32)) ||
-                (diffName === 'hard' && ev.energy >= energyP75 && (ev.pitchConf < 0.65 || sustainDur >= 0.42))
+                (diffName === 'hard' && ev.energy >= energyP68 && (ev.pitchConf < 0.70 || ev.spread >= spreadP65 || sustainDur >= 0.36)) ||
+                (diffName === 'medium' && ev.energy >= energyP75 && (ev.pitchConf < 0.65 || sustainDur >= 0.42))
               );
 
             if (isChordCandidate) {
@@ -2467,25 +2515,9 @@
 
       if (reportProgress) reportProgress('Mapping melodic phrase contours & sustains...', 78);
 
+      // Density ladder modelled on GH3 (Easy ~28%, Medium ~51%, Hard ~75% of Expert onsets).
+      // Easy/Medium pick their own onsets; Hard is derived from Expert (below).
       const profiles = {
-        novice: {
-          minGapSec: 0.36,
-          p50Mult: isStem ? 1.45 : 1.65,
-          p85Mult: isStem ? 0.52 : 0.60,
-          ratioAboveBase: isStem ? 0.48 : 0.56,
-          energyMult: 1.25,
-          minNps: 0.75,
-          maxNps: 2.2
-        },
-        hard: {
-          minGapSec: 0.18,
-          p50Mult: isStem ? 1.00 : 1.15,
-          p85Mult: isStem ? 0.30 : 0.36,
-          ratioAboveBase: isStem ? 0.30 : 0.36,
-          energyMult: 1.05,
-          minNps: 1.35,
-          maxNps: 3.8
-        },
         expert: {
           minGapSec: 0.095,
           p50Mult: isStem ? 0.72 : 0.88,
@@ -2499,14 +2531,60 @@
 
       yield;
       const expertEvents = yield* pickOnsets(profiles.expert);
-      if (reportProgress) reportProgress('Building Expert, Hard & Novice charts...', 88);
-      const hardEvents = yield* pickOnsets(profiles.hard);
-      const noviceEvents = yield* pickOnsets(profiles.novice);
+      if (reportProgress) reportProgress('Building Expert, Hard, Medium & Easy charts...', 86);
+      // GH3-style reductions: every lower difficulty is a strict subset of the Expert onsets,
+      // preferring strong notes on beats / 8ths. The minimum gap widens until the chart reaches its
+      // share of Expert, but stays inside a per-difficulty spacing range so slow songs keep notes.
+      function gridBonus(t) {
+        const pos = (t - bestPhase) / beatInterval;
+        const tol = 0.09;
+        if (Math.abs(pos - Math.round(pos)) < tol) return 1.25;           // on the beat
+        if (Math.abs(pos * 2 - Math.round(pos * 2)) < tol * 2) return 1.1; // on an 8th
+        return 1.0;
+      }
+      function reduceByGap(events, minGap) {
+        const order = events.map((ev, i) => i)
+          .sort((a, b) => (events[b].strength * gridBonus(events[b].time)) - (events[a].strength * gridBonus(events[a].time)));
+        const keep = new Uint8Array(events.length);
+        const keptTimes = [];
+        for (const i of order) {
+          const t = events[i].time;
+          // keptTimes is small per neighbourhood: binary search the insertion point
+          let lo = 0, hi = keptTimes.length;
+          while (lo < hi) { const mid = (lo + hi) >> 1; if (keptTimes[mid] < t) lo = mid + 1; else hi = mid; }
+          const near = (lo > 0 && t - keptTimes[lo - 1] < minGap) || (lo < keptTimes.length && keptTimes[lo] - t < minGap);
+          if (near) continue;
+          keptTimes.splice(lo, 0, t);
+          keep[i] = 1;
+        }
+        return events.filter((_, i) => keep[i]);
+      }
+      function* reduceToShare(share, minGapLo, minGapHi) {
+        const target = Math.round(expertEvents.length * share);
+        let out = reduceByGap(expertEvents, minGapLo);
+        for (let gap = minGapLo + 0.01; gap <= minGapHi + 1e-9 && out.length > target; gap += 0.01) {
+          out = reduceByGap(expertEvents, gap);
+          yield;
+        }
+        return out;
+      }
+      const hardEvents = yield* reduceToShare(0.75, 0.10, 0.18);
+      const mediumEvents = yield* reduceToShare(0.51, 0.18, 0.45);
+      const easyEvents = yield* reduceToShare(0.28, 0.36, 0.95);
+
+      const expertLanes = computeLanes(expertEvents, 3);
+      const laneOfEvent = new Map(expertEvents.map((ev, i) => [ev, expertLanes[i]]));
+      // Easy squeezes the 4 Expert lanes onto 3 (0,1,1,2) like GH3 Easy's 3 frets
+      const lanesFor = (evs, isEasy) => Int8Array.from(evs, ev => {
+        const l = laneOfEvent.get(ev) || 0;
+        return isEasy ? Math.round(l * 2 / 3) : l;
+      });
 
       const charts = {
-        novice: buildDifficultyChart(noviceEvents, 'novice'),
-        hard: buildDifficultyChart(hardEvents, 'hard'),
-        expert: buildDifficultyChart(expertEvents, 'expert')
+        easy: buildDifficultyChart(easyEvents, 'easy', lanesFor(easyEvents, true)),
+        medium: buildDifficultyChart(mediumEvents, 'medium', lanesFor(mediumEvents, false)),
+        hard: buildDifficultyChart(hardEvents, 'hard', lanesFor(hardEvents, false)),
+        expert: buildDifficultyChart(expertEvents, 'expert', expertLanes)
       };
 
       if (reportProgress) reportProgress('Charting complete!', 100);
@@ -2883,12 +2961,25 @@
 
     async function ensureDemoSongInLibrary() {
       const existing = appState.songs.find(s => s.id === 'demo-rock-riff-v1');
-      if (existing) return;
+      if (existing && !existing.legacyCharts) return;
 
       const sr = 22050;
       const synth = synthesizeDemoRockRiff(sr, false);
-      const wavBuffer = encodeMonoWavArrayBuffer(synth.samples, sr);
       const chartData = await runAutoCharter(new Float32Array(synth.samples), sr, true, null);
+
+      if (existing) {
+        // Stored demo from before Easy/Medium/Hard/Expert: refresh charts, keep audio & stats
+        existing.bpm = chartData.bpm;
+        existing.beatOffset = chartData.beatOffset;
+        existing.duration = chartData.duration;
+        existing.charts = chartData.charts;
+        existing.chartVersion = CHART_VERSION;
+        existing.legacyCharts = false;
+        await dbSaveSong(existing);
+        return;
+      }
+
+      const wavBuffer = encodeMonoWavArrayBuffer(synth.samples, sr);
 
       const demoSong = {
         id: 'demo-rock-riff-v1',
@@ -2901,11 +2992,8 @@
         beatOffset: chartData.beatOffset,
         duration: chartData.duration,
         charts: chartData.charts,
-        stats: {
-          novice: { highScore: 0, bestAcc: 0, maxStreak: 0 },
-          hard: { highScore: 0, bestAcc: 0, maxStreak: 0 },
-          expert: { highScore: 0, bestAcc: 0, maxStreak: 0 }
-        },
+        chartVersion: CHART_VERSION,
+        stats: emptyStats(),
         createdAt: Date.now()
       };
 
@@ -3055,10 +3143,167 @@
       game.canvasRect = canvas.getBoundingClientRect();
       game.w = Math.max(300, rect.width);
       game.h = Math.max(480, rect.height);
-      game.dpr = Math.min(window.devicePixelRatio || 1, 3);
+      // 2x is visually indistinguishable at this content scale but fills 56% fewer pixels than 3x
+      game.dpr = Math.min(window.devicePixelRatio || 1, 2);
       canvas.width = Math.round(game.w * game.dpr);
       canvas.height = Math.round(game.h * game.dpr);
       ctx.setTransform(game.dpr, 0, 0, game.dpr, 0, 0);
+      renderCache.key = '';
+    }
+
+    // ---- Render caches: static layers & sprites rebuilt only when the layout changes ----------
+    // Rebuilding gradients and blurred shadows for every note/particle each frame created GC churn
+    // and periodic dropped frames on iPhone; the drawn result is the same.
+    const renderCache = { key: '' };
+
+    function makeLayer(w, h, dpr) {
+      const c = document.createElement('canvas');
+      c.width = Math.max(1, Math.round(w * dpr));
+      c.height = Math.max(1, Math.round(h * dpr));
+      const g = c.getContext('2d');
+      g.setTransform(dpr, 0, 0, dpr, 0, 0);
+      return { c, g };
+    }
+
+    function ensureRenderCache(layout) {
+      const key = `${layout.w}x${layout.h}@${game.dpr}`;
+      if (renderCache.key === key) return renderCache;
+      const { w, h, centerX, horizonY, hitY, hitHalfW, scaleFar } = layout;
+      const dpr = game.dpr;
+      const topHalfW = hitHalfW * scaleFar;
+      const bottomY = h + 16;
+      const bottomProjFrac = (bottomY - horizonY) / (hitY - horizonY);
+      const bottomHalfW = topHalfW + (hitHalfW - topHalfW) * bottomProjFrac;
+
+      // Back layer: stage backdrop, horizon glow, wood fretboard & depth shading
+      const back = makeLayer(w, h, dpr);
+      let g = back.g;
+      const bgGrad = g.createLinearGradient(0, 0, 0, h);
+      bgGrad.addColorStop(0, '#090e1f');
+      bgGrad.addColorStop(0.28, '#10162c');
+      bgGrad.addColorStop(1, '#04060c');
+      g.fillStyle = bgGrad;
+      g.fillRect(0, 0, w, h);
+      const glowGrad = g.createRadialGradient(centerX, horizonY, 6, centerX, horizonY, w * 0.65);
+      glowGrad.addColorStop(0, 'rgba(255, 45, 70, 0.24)');
+      glowGrad.addColorStop(0.45, 'rgba(34, 150, 255, 0.12)');
+      glowGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      g.fillStyle = glowGrad;
+      g.fillRect(0, 0, w, h * 0.55);
+      g.save();
+      g.beginPath();
+      g.moveTo(centerX - topHalfW, horizonY);
+      g.lineTo(centerX + topHalfW, horizonY);
+      g.lineTo(centerX + bottomHalfW, bottomY);
+      g.lineTo(centerX - bottomHalfW, bottomY);
+      g.closePath();
+      g.clip();
+      if (game.woodPatternCanvas) {
+        g.drawImage(game.woodPatternCanvas, centerX - bottomHalfW, horizonY, bottomHalfW * 2, bottomY - horizonY);
+      } else {
+        g.fillStyle = '#26130e';
+        g.fillRect(centerX - bottomHalfW, horizonY, bottomHalfW * 2, bottomY - horizonY);
+      }
+      const woodShade = g.createLinearGradient(0, horizonY, 0, bottomY);
+      woodShade.addColorStop(0, 'rgba(5, 8, 18, 0.88)');
+      woodShade.addColorStop(0.20, 'rgba(18, 8, 6, 0.28)');
+      woodShade.addColorStop(0.85, 'rgba(12, 5, 4, 0.16)');
+      woodShade.addColorStop(1, 'rgba(4, 2, 2, 0.55)');
+      g.fillStyle = woodShade;
+      g.fillRect(centerX - bottomHalfW, horizonY, bottomHalfW * 2, bottomY - horizonY);
+      g.restore();
+
+      // Horizon fog (drawn live above strings, so keep it as a gradient object)
+      const fogGrad = ctx.createLinearGradient(0, horizonY, 0, horizonY + (hitY - horizonY) * 0.11);
+      fogGrad.addColorStop(0, 'rgba(7, 11, 24, 0.96)');
+      fogGrad.addColorStop(0.5, 'rgba(10, 15, 32, 0.35)');
+      fogGrad.addColorStop(1, 'rgba(10, 15, 32, 0)');
+
+      // Glowing red rails layer
+      const rails = makeLayer(w, h, dpr);
+      g = rails.g;
+      g.lineCap = 'round';
+      g.shadowColor = '#ff1a35';
+      g.shadowBlur = 18;
+      g.strokeStyle = '#ff2640';
+      g.lineWidth = 6.2;
+      g.beginPath();
+      g.moveTo(centerX - topHalfW, horizonY);
+      g.lineTo(centerX - bottomHalfW, bottomY);
+      g.moveTo(centerX + topHalfW, horizonY);
+      g.lineTo(centerX + bottomHalfW, bottomY);
+      g.stroke();
+      g.shadowBlur = 4;
+      g.strokeStyle = '#ff9ba8';
+      g.lineWidth = 1.9;
+      g.beginPath();
+      g.moveTo(centerX - topHalfW, horizonY);
+      g.lineTo(centerX - bottomHalfW, bottomY);
+      g.moveTo(centerX + topHalfW, horizonY);
+      g.lineTo(centerX + bottomHalfW, bottomY);
+      g.stroke();
+
+      // Note sprites (one per lane) at the largest on-screen size, scaled down per note
+      const noteR = hitHalfW * 0.175 * 1.25;      // covers scale up to 1.25 (slightly past the line)
+      const noteThick = 6.5 * 1.25;
+      const pad = 16 * 1.25 + 4;
+      const noteSprites = LANE_COLORS.map(col => {
+        const sw = (noteR + pad) * 2;
+        const sh = (noteR * 0.56 + pad) * 2 + noteThick;
+        const L = makeLayer(sw, sh, dpr);
+        const n = L.g;
+        const nx = sw / 2, ny = noteR * 0.56 + pad, rx = noteR, ry = rx * 0.56;
+        n.beginPath();
+        n.ellipse(nx, ny + noteThick, rx, ry, 0, 0, Math.PI * 2);
+        n.fillStyle = col.dark;
+        n.fill();
+        n.shadowColor = col.main;
+        n.shadowBlur = 16 * 1.25;
+        n.beginPath();
+        n.ellipse(nx, ny, rx, ry, 0, 0, Math.PI * 2);
+        const rimGrad = n.createRadialGradient(nx, ny - ry * 0.25, rx * 0.15, nx, ny, rx);
+        rimGrad.addColorStop(0, col.bright);
+        rimGrad.addColorStop(0.55, col.main);
+        rimGrad.addColorStop(1, col.dark);
+        n.fillStyle = rimGrad;
+        n.fill();
+        n.shadowBlur = 0;
+        n.lineWidth = 2.8 * 1.25;
+        n.strokeStyle = '#e8f0ff';
+        n.stroke();
+        n.beginPath();
+        n.ellipse(nx, ny, rx * 0.56, ry * 0.54, 0, 0, Math.PI * 2);
+        n.fillStyle = '#0c101d';
+        n.fill();
+        n.beginPath();
+        n.ellipse(nx, ny, rx * 0.34, ry * 0.32, 0, 0, Math.PI * 2);
+        n.fillStyle = '#ffffff';
+        n.fill();
+        return { c: L.c, w: sw, h: sh, cx: nx, cy: ny, r: noteR };
+      });
+
+      // Flame particle sprites (alpha applied with globalAlpha at draw time)
+      const particleR = 24;
+      const makeFlame = (c0, c1, c2) => {
+        const L = makeLayer(particleR * 2, particleR * 2, dpr);
+        const grad = L.g.createRadialGradient(particleR, particleR, particleR * 0.5 / 9.5, particleR, particleR, particleR);
+        grad.addColorStop(0, c0);
+        grad.addColorStop(0.45, c1);
+        grad.addColorStop(1, c2);
+        L.g.fillStyle = grad;
+        L.g.beginPath();
+        L.g.arc(particleR, particleR, particleR, 0, Math.PI * 2);
+        L.g.fill();
+        return L.c;
+      };
+      const flameYellow = makeFlame('rgba(255, 252, 200, 1)', 'rgba(255, 162, 32, 0.85)', 'rgba(255, 45, 20, 0)');
+      const flameOrange = makeFlame('rgba(255, 210, 110, 1)', 'rgba(255, 86, 20, 0.85)', 'rgba(210, 12, 25, 0)');
+
+      Object.assign(renderCache, {
+        key, back: back.c, rails: rails.c, fogGrad, noteSprites, flameYellow, flameOrange,
+        metalGrads: [], coreGrads: {}
+      });
+      return renderCache;
     }
 
     // Authentic GH3-calibrated 3D perspective depth projection (1/z scaling)
@@ -3418,11 +3663,7 @@
       // Save best stats to IndexedDB
       if (game.song) {
         if (!game.song.stats) {
-          game.song.stats = {
-            novice: { highScore: 0, bestAcc: 0, maxStreak: 0 },
-            hard: { highScore: 0, bestAcc: 0, maxStreak: 0 },
-            expert: { highScore: 0, bestAcc: 0, maxStreak: 0 }
-          };
+          game.song.stats = emptyStats();
         }
         const st = game.song.stats[game.difficulty] || { highScore: 0, bestAcc: 0, maxStreak: 0 };
         st.highScore = Math.max(st.highScore || 0, finalScore);
@@ -3770,21 +4011,10 @@
       const layout = getHighwayLayout();
       const { w, h, centerX, horizonY, hitY, hitHalfW, scaleFar } = layout;
 
-      // 1. Deep Stage Backdrop
-      const bgGrad = ctx.createLinearGradient(0, 0, 0, h);
-      bgGrad.addColorStop(0, '#090e1f');
-      bgGrad.addColorStop(0.28, '#10162c');
-      bgGrad.addColorStop(1, '#04060c');
-      ctx.fillStyle = bgGrad;
-      ctx.fillRect(0, 0, w, h);
+      const rc = ensureRenderCache(layout);
 
-      // Subtle horizon stage glow
-      const glowGrad = ctx.createRadialGradient(centerX, horizonY, 6, centerX, horizonY, w * 0.65);
-      glowGrad.addColorStop(0, 'rgba(255, 45, 70, 0.24)');
-      glowGrad.addColorStop(0.45, 'rgba(34, 150, 255, 0.12)');
-      glowGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
-      ctx.fillStyle = glowGrad;
-      ctx.fillRect(0, 0, w, h * 0.55);
+      // 1-2. Deep stage backdrop, horizon glow & dark wood-grain fretboard (cached layer)
+      ctx.drawImage(rc.back, 0, 0, w, h);
 
       // Compute fretboard trapezoid corners (extends smoothly to bottom edge below hit line)
       const topHalfW = hitHalfW * scaleFar;
@@ -3792,7 +4022,7 @@
       const bottomProjFrac = (bottomY - horizonY) / (hitY - horizonY);
       const bottomHalfW = topHalfW + (hitHalfW - topHalfW) * bottomProjFrac;
 
-      // 2. Dark Wood-Grain 3D Fretboard
+      // Live fretboard overlays stay clipped to the board
       ctx.save();
       ctx.beginPath();
       ctx.moveTo(centerX - topHalfW, horizonY);
@@ -3801,22 +4031,6 @@
       ctx.lineTo(centerX - bottomHalfW, bottomY);
       ctx.closePath();
       ctx.clip();
-
-      if (game.woodPatternCanvas) {
-        ctx.drawImage(game.woodPatternCanvas, centerX - bottomHalfW, horizonY, bottomHalfW * 2, bottomY - horizonY);
-      } else {
-        ctx.fillStyle = '#26130e';
-        ctx.fillRect(centerX - bottomHalfW, horizonY, bottomHalfW * 2, bottomY - horizonY);
-      }
-
-      // Vertical depth shading & glossy center sheen
-      const woodShade = ctx.createLinearGradient(0, horizonY, 0, bottomY);
-      woodShade.addColorStop(0, 'rgba(5, 8, 18, 0.88)');
-      woodShade.addColorStop(0.20, 'rgba(18, 8, 6, 0.28)');
-      woodShade.addColorStop(0.85, 'rgba(12, 5, 4, 0.16)');
-      woodShade.addColorStop(1, 'rgba(4, 2, 2, 0.55)');
-      ctx.fillStyle = woodShade;
-      ctx.fillRect(centerX - bottomHalfW, horizonY, bottomHalfW * 2, bottomY - horizonY);
 
       // Subtle lane highlight when finger holds a lane
       for (let l = 0; l < 4; l++) {
@@ -3895,40 +4109,12 @@
       }
 
       // Light horizon depth fade so notes appear smoothly without hiding the top of the highway
-      const fogGrad = ctx.createLinearGradient(0, horizonY, 0, horizonY + (hitY - horizonY) * 0.11);
-      fogGrad.addColorStop(0, 'rgba(7, 11, 24, 0.96)');
-      fogGrad.addColorStop(0.5, 'rgba(10, 15, 32, 0.35)');
-      fogGrad.addColorStop(1, 'rgba(10, 15, 32, 0)');
-      ctx.fillStyle = fogGrad;
+      ctx.fillStyle = rc.fogGrad;
       ctx.fillRect(centerX - bottomHalfW, horizonY, bottomHalfW * 2, (hitY - horizonY) * 0.12);
       ctx.restore();
 
-      // 5. Glowing Bright Red Outer Rails Framing Both Sides
-      ctx.save();
-      ctx.lineCap = 'round';
-      ctx.shadowColor = '#ff1a35';
-      ctx.shadowBlur = 18;
-      ctx.strokeStyle = '#ff2640';
-      ctx.lineWidth = 6.2;
-
-      ctx.beginPath();
-      ctx.moveTo(centerX - topHalfW, horizonY);
-      ctx.lineTo(centerX - bottomHalfW, bottomY);
-      ctx.moveTo(centerX + topHalfW, horizonY);
-      ctx.lineTo(centerX + bottomHalfW, bottomY);
-      ctx.stroke();
-
-      // Hot inner neon core on rails
-      ctx.shadowBlur = 4;
-      ctx.strokeStyle = '#ff9ba8';
-      ctx.lineWidth = 1.9;
-      ctx.beginPath();
-      ctx.moveTo(centerX - topHalfW, horizonY);
-      ctx.lineTo(centerX - bottomHalfW, bottomY);
-      ctx.moveTo(centerX + topHalfW, horizonY);
-      ctx.lineTo(centerX + bottomHalfW, bottomY);
-      ctx.stroke();
-      ctx.restore();
+      // 5. Glowing bright red outer rails with hot neon core (cached layer)
+      ctx.drawImage(rc.rails, 0, 0, w, h);
 
       // 6. Bottom Receptors: 4 Chunky 3D Metallic Hexagonal Tap Buttons
       const receptorRx = hitHalfW * 0.215;
@@ -3953,11 +4139,15 @@
 
         // Metallic silver bezel rim
         drawHexagonPath(cx, cy + pressOffset, receptorRx, receptorRy);
-        const metalGrad = ctx.createLinearGradient(cx - receptorRx, cy - receptorRy, cx + receptorRx, cy + receptorRy);
-        metalGrad.addColorStop(0, '#eef4ff');
-        metalGrad.addColorStop(0.35, '#8b99b5');
-        metalGrad.addColorStop(0.7, '#d8e3f5');
-        metalGrad.addColorStop(1, '#4c5770');
+        let metalGrad = rc.metalGrads[l];
+        if (!metalGrad) {
+          metalGrad = ctx.createLinearGradient(cx - receptorRx, cy - receptorRy, cx + receptorRx, cy + receptorRy);
+          metalGrad.addColorStop(0, '#eef4ff');
+          metalGrad.addColorStop(0.35, '#8b99b5');
+          metalGrad.addColorStop(0.7, '#d8e3f5');
+          metalGrad.addColorStop(1, '#4c5770');
+          rc.metalGrads[l] = metalGrad;
+        }
         ctx.fillStyle = metalGrad;
         ctx.fill();
         ctx.lineWidth = 2;
@@ -3973,13 +4163,18 @@
         drawHexagonPath(cx, cy + pressOffset, receptorRx * 0.62, receptorRy * 0.58);
         ctx.shadowColor = col.main;
         ctx.shadowBlur = pressed || flash > 0.1 ? 22 : 10;
-        const coreGrad = ctx.createRadialGradient(
-          cx, cy + pressOffset - receptorRy * 0.12, 2,
-          cx, cy + pressOffset, receptorRx * 0.65
-        );
-        coreGrad.addColorStop(0, pressed ? '#ffffff' : col.bright);
-        coreGrad.addColorStop(0.55, col.main);
-        coreGrad.addColorStop(1, col.dark);
+        const coreKey = l + (pressed ? 'p' : 'u');
+        let coreGrad = rc.coreGrads[coreKey];
+        if (!coreGrad) {
+          coreGrad = ctx.createRadialGradient(
+            cx, cy + pressOffset - receptorRy * 0.12, 2,
+            cx, cy + pressOffset, receptorRx * 0.65
+          );
+          coreGrad.addColorStop(0, pressed ? '#ffffff' : col.bright);
+          coreGrad.addColorStop(0.55, col.main);
+          coreGrad.addColorStop(1, col.dark);
+          rc.coreGrads[coreKey] = coreGrad;
+        }
         ctx.fillStyle = coreGrad;
         ctx.fill();
 
@@ -4056,52 +4251,14 @@
         const proj = projectDepth(dt, layout);
         if (!proj) continue;
 
-        const col = LANE_COLORS[n.lane];
+        // Glowing 3D puck (cached per-lane sprite, scaled by depth)
+        const spr = rc.noteSprites[n.lane];
         const nx = laneCenterX(n.lane, proj.halfW, centerX);
         const ny = proj.y;
-        const rx = hitHalfW * 0.175 * proj.scale;
-        const ry = rx * 0.56;
-        const thickness = Math.max(2, 6.5 * proj.scale);
-        const alpha = Math.min(1, proj.p * 3.0);
-
-        ctx.save();
-        ctx.globalAlpha = alpha;
-
-        // 3D puck cylinder underside
-        ctx.beginPath();
-        ctx.ellipse(nx, ny + thickness, rx, ry, 0, 0, Math.PI * 2);
-        ctx.fillStyle = col.dark;
-        ctx.fill();
-
-        // Glowing outer colored ring
-        ctx.shadowColor = col.main;
-        ctx.shadowBlur = 16 * proj.scale;
-        ctx.beginPath();
-        ctx.ellipse(nx, ny, rx, ry, 0, 0, Math.PI * 2);
-        const rimGrad = ctx.createRadialGradient(nx, ny - ry * 0.25, rx * 0.15, nx, ny, rx);
-        rimGrad.addColorStop(0, col.bright);
-        rimGrad.addColorStop(0.55, col.main);
-        rimGrad.addColorStop(1, col.dark);
-        ctx.fillStyle = rimGrad;
-        ctx.fill();
-
-        // Metallic silver rim ring
-        ctx.shadowBlur = 0;
-        ctx.lineWidth = Math.max(1.2, 2.8 * proj.scale);
-        ctx.strokeStyle = '#e8f0ff';
-        ctx.stroke();
-
-        // Inner circular dark ring recess + bright jewel center
-        ctx.beginPath();
-        ctx.ellipse(nx, ny, rx * 0.56, ry * 0.54, 0, 0, Math.PI * 2);
-        ctx.fillStyle = '#0c101d';
-        ctx.fill();
-
-        ctx.beginPath();
-        ctx.ellipse(nx, ny, rx * 0.34, ry * 0.32, 0, 0, Math.PI * 2);
-        ctx.fillStyle = '#ffffff';
-        ctx.fill();
-        ctx.restore();
+        const k = (hitHalfW * 0.175 * proj.scale) / spr.r;
+        ctx.globalAlpha = Math.min(1, proj.p * 3.0);
+        ctx.drawImage(spr.c, nx - spr.cx * k, ny - spr.cy * k, spr.w * k, spr.h * k);
+        ctx.globalAlpha = 1;
       }
 
       // 9. Fiery Orange/Red Flame Burst Particles
@@ -4109,23 +4266,11 @@
       ctx.globalCompositeOperation = 'lighter';
       for (const p of game.particles) {
         const t = p.life / p.maxLife;
-        const radius = Math.max(0.8, p.size * (1 - t * 0.72));
-        const alpha = (1 - t) * 0.92;
-        const grad = ctx.createRadialGradient(p.x, p.y, 0.5, p.x, p.y, radius * 1.9);
-        if (p.hue === 'yellow') {
-          grad.addColorStop(0, `rgba(255, 252, 200, ${alpha})`);
-          grad.addColorStop(0.45, `rgba(255, 162, 32, ${alpha * 0.85})`);
-          grad.addColorStop(1, 'rgba(255, 45, 20, 0)');
-        } else {
-          grad.addColorStop(0, `rgba(255, 210, 110, ${alpha})`);
-          grad.addColorStop(0.45, `rgba(255, 86, 20, ${alpha * 0.85})`);
-          grad.addColorStop(1, 'rgba(210, 12, 25, 0)');
-        }
-        ctx.fillStyle = grad;
-        ctx.beginPath();
-        ctx.arc(p.x, p.y, radius * 1.9, 0, Math.PI * 2);
-        ctx.fill();
+        const radius = Math.max(0.8, p.size * (1 - t * 0.72)) * 1.9;
+        ctx.globalAlpha = (1 - t) * 0.92;
+        ctx.drawImage(p.hue === 'yellow' ? rc.flameYellow : rc.flameOrange, p.x - radius, p.y - radius, radius * 2, radius * 2);
       }
+      ctx.globalAlpha = 1;
       ctx.restore();
 
       // 10. Floating Judgment Text & Bold White COMBO xN
@@ -4256,7 +4401,8 @@
       countLabel.textContent = `${sorted.length} ${sorted.length === 1 ? 'track' : 'tracks'}`;
 
       for (const song of sorted) {
-        const diff = appState.selectedDiffBySong.get(song.id) || 'hard';
+        let diff = appState.selectedDiffBySong.get(song.id) || DEFAULT_DIFF;
+        if (!DIFFICULTIES.includes(diff)) diff = DEFAULT_DIFF;
         appState.selectedDiffBySong.set(song.id, diff);
 
         const chart = (song.charts && song.charts[diff]) ? song.charts[diff] : [];
@@ -4282,14 +4428,13 @@
                 <span>&bull;</span>
                 <span>${chart.length} notes</span>
                 ${sourceBadge}
+                ${song.legacyCharts ? '<span class="badge badge-demo">Re-Chart for new Hard</span>' : ''}
               </div>
             </div>
           </div>
 
           <div class="diff-pills">
-            <button class="diff-pill ${diff === 'novice' ? 'active' : ''}" data-diff="novice">Novice</button>
-            <button class="diff-pill ${diff === 'hard' ? 'active' : ''}" data-diff="hard">Hard</button>
-            <button class="diff-pill ${diff === 'expert' ? 'active' : ''}" data-diff="expert">Expert</button>
+            ${DIFFICULTIES.map(d => `<button class="diff-pill ${diff === d ? 'active' : ''}" data-diff="${d}">${DIFF_LABELS[d]}</button>`).join('')}
           </div>
 
           <div class="stats-strip">
@@ -4327,7 +4472,14 @@
         });
 
         card.querySelector('.btn-play-song').addEventListener('click', () => {
-          const chosenDiff = appState.selectedDiffBySong.get(song.id) || 'hard';
+          const chosenDiff = appState.selectedDiffBySong.get(song.id) || DEFAULT_DIFF;
+          const chosenChart = song.charts && song.charts[chosenDiff];
+          if (!chosenChart || chosenChart.length === 0) {
+            showToast(song.legacyCharts
+              ? `Tap Re-Chart to generate the new ${DIFF_LABELS[chosenDiff]} chart for this song.`
+              : `No ${DIFF_LABELS[chosenDiff]} notes were detected in this song.`, 3600);
+            return;
+          }
           startSong(song, chosenDiff);
         });
 
@@ -4375,6 +4527,9 @@
         song.beatOffset = chartData.beatOffset;
         song.duration = chartData.duration;
         song.charts = chartData.charts;
+        song.chartVersion = CHART_VERSION;
+        song.legacyCharts = false;
+        song.stats = Object.assign(emptyStats(), song.stats || {});
 
         const saveRes = await dbSaveSong(song);
         hideLoading();
@@ -4484,17 +4639,14 @@
           beatOffset: chartData.beatOffset,
           duration: chartData.duration,
           charts: chartData.charts,
-          stats: {
-            novice: { highScore: 0, bestAcc: 0, maxStreak: 0 },
-            hard: { highScore: 0, bestAcc: 0, maxStreak: 0 },
-            expert: { highScore: 0, bestAcc: 0, maxStreak: 0 }
-          },
+          chartVersion: CHART_VERSION,
+          stats: emptyStats(),
           createdAt: Date.now()
         };
 
         const saveRes = await dbSaveSong(newSong);
         appState.songs.push(newSong);
-        appState.selectedDiffBySong.set(newSong.id, 'hard');
+        appState.selectedDiffBySong.set(newSong.id, DEFAULT_DIFF);
         appState.heavyTask = null;
         resetAddForm();
         switchScreen('screen-library');
@@ -4705,7 +4857,7 @@
       try {
         appState.db = await openDB();
         appState.dbLost = false;
-        appState.songs = await dbGetAllSongs();
+        appState.songs = (await dbGetAllSongs()).map(migrateSongRecord);
       } catch (err) {
         appState.songs = [...appState.memoryFallbackSongs];
       }

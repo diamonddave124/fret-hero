@@ -1743,18 +1743,29 @@
           }
         }
       } else {
-        // Simple boxcar anti-alias average while downmixing & decimating
-        const invScale = 1 / (numChannels * decimateFactor);
+        // Center the low-pass on the retained sample so decimation adds no time shift.
+        const radius = 8 * decimateFactor;
+        const taps = new Float64Array(2 * radius + 1);
+        const fc = 0.40 / decimateFactor;
+        let dc = 0;
+        for (let k = -radius; k <= radius; k++) {
+          const w = 0.42 + 0.5 * Math.cos(Math.PI * k / radius) + 0.08 * Math.cos(2 * Math.PI * k / radius);
+          const tap = w * (k ? Math.sin(2 * Math.PI * fc * k) / (Math.PI * k) : 2 * fc);
+          dc += taps[k + radius] = tap;
+        }
         for (let i = 0; i < outLen; i++) {
+          if ((i & 0xffff) === 0xffff) {
+            if (onProgress) onProgress('Low-pass decimating to ~22 kHz...', 12 + 9 * (i / outLen));
+            await new Promise(r => setTimeout(r, 0));
+          }
           const base = i * decimateFactor;
           let sum = 0;
-          for (let k = 0; k < decimateFactor; k++) {
-            const idx = base + k;
-            for (let c = 0; c < numChannels; c++) {
-              sum += channels[c][idx];
+          for (const ch of channels) {
+            for (let k = Math.max(-radius, -base); k <= Math.min(radius, origLen - 1 - base); k++) {
+              sum += ch[base + k] * taps[k + radius];
             }
           }
-          mono[i] = sum * invScale;
+          mono[i] = sum / (dc * numChannels);
         }
       }
 
@@ -1786,7 +1797,10 @@
       const hopSize = fftSize >> 2;
       const halfBins = (fftSize >> 1) + 1;
       const frameDur = hopSize / sampleRate;
-      const numFrames = Math.max(0, Math.floor((samples.length - fftSize) / hopSize) + 1);
+      const numFrames = samples.length ? Math.ceil(samples.length / hopSize) + 2 + fftSize / hopSize : 0;
+      const frameOrigin = -(fftSize + 1 + 2 * hopSize) / (2 * sampleRate); // center of first zero-padded Hann
+      const frameTime = m => frameOrigin + m * frameDur;
+      const absBandFloor = 1e-5; // weighted per-bin RMS, for normalized floating-point PCM
 
       if (numFrames < 8) {
         return {
@@ -1860,8 +1874,8 @@
       const minHz = isStem ? 80 : 250;
       const maxHz = isStem ? 4500 : 3500;
       const binHz = sampleRate / fftSize;
-      const minBin = Math.max(1, Math.floor(minHz / binHz));
-      const maxBin = Math.min(halfBins - 1, Math.ceil(maxHz / binHz));
+      const minBin = Math.max(1, Math.ceil(minHz / binHz));
+      const maxBin = Math.min(halfBins - 1, Math.floor(maxHz / binHz));
 
       const bandWeights = new Float32Array(halfBins);
       const logBinFreq = new Float32Array(halfBins);
@@ -1893,9 +1907,10 @@
       const progressStep = Math.max(1, Math.floor(numFrames / 24));
 
       for (let m = 0; m < numFrames; m++) {
-        const offset = m * hopSize;
+        const offset = m * hopSize - fftSize - hopSize;
         for (let i = 0; i < fftSize; i++) {
-          re[i] = samples[offset + i] * hann[i];
+          const j = offset + i;
+          re[i] = j >= 0 && j < samples.length ? samples[j] * hann[i] : 0;
           im[i] = 0;
         }
 
@@ -1905,7 +1920,7 @@
         let powerSum = 0;
         let centroidNum = 0;
         let magSum = 0;
-        let l2SqSum = 0;
+        let peakPower = 0;
 
         for (let k = minBin; k <= maxBin; k++) {
           const w = bandWeights[k];
@@ -1920,18 +1935,20 @@
 
           const wMag = mag * w;
           powerSum += wMag * wMag;
-          l2SqSum += wMag * wMag;
+          peakPower = Math.max(peakPower, wMag * wMag);
           centroidNum += logBinFreq[k] * wMag;
           magSum += wMag;
         }
 
         // L2-normalized spectral novelty: detects distorted chord/fret shifts even under brickwall compression
-        const l2Norm = Math.sqrt(l2SqSum) + 1e-6;
+        const l2Norm = Math.sqrt(powerSum);
+        const rms = l2Norm / Math.sqrt(maxBin - minBin + 1);
+        const reliable = rms >= absBandFloor && (rms >= 8 * absBandFloor || peakPower >= 16 * rms * rms);
         let novSum = 0;
         for (let k = minBin; k <= maxBin; k++) {
           const w = bandWeights[k];
           if (w <= 0) continue;
-          const nm = (currMagRaw[k] * w) / l2Norm;
+          const nm = reliable ? (currMagRaw[k] * w) / l2Norm : 0;
           const nd = nm - prevNormMag[k];
           if (nd > 0) novSum += nd;
           prevNormMag[k] = nm;
@@ -1939,7 +1956,7 @@
 
         flux[m] = fluxSum;
         novelty[m] = novSum;
-        bandRms[m] = Math.sqrt(powerSum / Math.max(1, maxBin - minBin + 1));
+        bandRms[m] = reliable ? rms : 0;
         const cMidi = magSum > 1e-6 ? (centroidNum / magSum) : 60;
         centroidMidi[m] = cMidi;
 
@@ -1963,12 +1980,14 @@
         if ((m & 63) === 63) yield;
       }
 
-      // Wall-of-sound safe noise gate: use P05 capped at 8% of P90 so continuous distorted guitar is NEVER gated out
       const rmsSorted = Float32Array.from(bandRms).sort();
-      const rmsP90 = rmsSorted[Math.floor(rmsSorted.length * 0.90)] || 0.01;
-      const rmsP05 = rmsSorted[Math.floor(rmsSorted.length * 0.05)] || 0.0001;
+      const rmsP90 = rmsSorted[Math.floor((numFrames - 1) * 0.90)];
+      const rmsP05 = rmsSorted[Math.floor((numFrames - 1) * 0.05)];
+      // Absolute floor (silence / dither / near-silent noise) PLUS the original relative floor that
+      // rejects MVSEP bleed in guitar-silent gaps (dropping it charted bleed as notes in testing)
       const energyGate = Math.max(
-        Math.min(rmsP05 * 1.35, rmsP90 * 0.08),
+        absBandFloor,
+        Math.min(1.35 * rmsP05, 0.08 * rmsP90),
         rmsP90 * (isStem ? 0.038 : 0.060)
       );
 
@@ -1979,19 +1998,23 @@
       }
       const activeDurationSec = Math.max(1.0, activeFrames * frameDur);
 
-      // Robust 98.5th-percentile scaling prevents one sharp click from suppressing the whole track
-      const fluxForScale = Float32Array.from(flux).sort();
-      const fluxScale = Math.max(1e-5, fluxForScale[Math.floor(fluxForScale.length * 0.985)] || 1);
-      const novForScale = Float32Array.from(novelty).sort();
-      const novScale = Math.max(1e-5, novForScale[Math.floor(novForScale.length * 0.985)] || 1);
+      function activeScale(values) {
+        const a = values.filter((v, i) => v > 0 && bandRms[i] >= energyGate).sort();
+        return a.length ? Math.max(1e-5, a[Math.floor((a.length - 1) * 0.985)]) : 1;
+      }
+      const fluxScale = activeScale(flux);
+      const novScale = activeScale(novelty);
 
       // Blend log-spectral flux (pick transients) + L2-normalized novelty (chord/fret changes)
       const combinedOdf = new Float32Array(numFrames);
       for (let m = 0; m < numFrames; m++) {
         const fNorm = Math.min(2.2, flux[m] / fluxScale);
         const nNorm = Math.min(2.2, novelty[m] / novScale);
-        const gateW = bandRms[m] >= energyGate ? 1.0 : 0.15;
-        combinedOdf[m] = 0.72 * fNorm + 0.28 * nNorm * gateW;
+        const rms = bandRms[m];
+        const prev = m ? bandRms[m - 1] : 0;
+        const rise = Math.max(0, Math.min(1, Math.log2(Math.max(rms, energyGate) / Math.max(prev, energyGate))));
+        const falling = bandRms[Math.min(m + 2, numFrames - 1)] < 0.60 * rms;
+        combinedOdf[m] = rms >= energyGate && !falling ? 0.72 * Math.max(fNorm, rise) + 0.28 * nNorm : 0;
       }
 
       // Light 3-tap smoothing on onset detection function
@@ -2039,8 +2062,9 @@
       // Estimate BPM via onset envelope autocorrelation (70 - 180 BPM)
       const minLag = Math.max(4, Math.floor((60 / 180) / frameDur));
       const maxLag = Math.min(numFrames >> 1, Math.ceil((60 / 70) / frameDur));
+      const lagScore = new Float64Array(maxLag + 1);
       let bestLag = Math.round((60 / 120) / frameDur);
-      let bestScore = -1;
+      let bestScore = 0;
 
       for (let lag = minLag; lag <= maxLag; lag++) {
         let corr = 0;
@@ -2051,13 +2075,18 @@
         }
         const bpmCand = 60 / (lag * frameDur);
         const prior = Math.exp(-0.5 * Math.pow((bpmCand - 122) / 38, 2));
-        const score = (corr / Math.max(1, count)) * (0.65 + 0.35 * prior);
+        const score = lagScore[lag] = (corr / Math.max(1, count)) * (0.65 + 0.35 * prior);
         if (score > bestScore) {
           bestScore = score;
           bestLag = lag;
         }
       }
-      const bpm = Math.round((60 / (bestLag * frameDur)) * 2) / 2;
+      if (bestScore > 0 && bestLag > minLag && bestLag < maxLag) {
+        const left = lagScore[bestLag - 1], right = lagScore[bestLag + 1];
+        const curvature = left - 2 * bestScore + right;
+        if (curvature < 0) bestLag += Math.max(-0.5, Math.min(0.5, 0.5 * (left - right) / curvature));
+      }
+      const bpm = bestScore > 0 ? Math.max(70, Math.min(180, 60 / (bestLag * frameDur))) : 120;
       const beatInterval = 60 / bpm;
 
       // Estimate beat phase offset
@@ -2068,7 +2097,7 @@
         const ph = (p / phaseSteps) * beatInterval;
         let sc = 0;
         for (let t = ph; t < duration; t += beatInterval) {
-          const fm = Math.round(t / frameDur);
+          const fm = Math.round((t - frameOrigin) / frameDur);
           if (fm >= 0 && fm < numFrames) sc += prominence[fm];
         }
         if (sc > bestPhaseScore) {
@@ -2079,14 +2108,14 @@
 
       // YIN pitch estimator (75 Hz - 1200 Hz)
       const yinMinTau = Math.max(4, Math.floor(sampleRate / 1200));
-      const yinMaxTau = Math.min(512, Math.ceil(sampleRate / 75));
-      const yinWin = Math.min(768, Math.floor(sampleRate * 0.032));
+      const yinMaxTau = Math.ceil(sampleRate / 75);
+      const yinWin = Math.floor(sampleRate * 0.032);
       const yinDiff = new Float32Array(yinMaxTau + 2);
       const yinCmnd = new Float32Array(yinMaxTau + 2);
 
       function estimateYinPitch(timeSec) {
         const startSample = Math.floor((timeSec + 0.016) * sampleRate);
-        if (startSample < 0 || startSample + yinWin + yinMaxTau >= samples.length) {
+        if (startSample < 0 || startSample + yinWin + yinMaxTau > samples.length) {
           return { midi: 60, confidence: 0 };
         }
 
@@ -2136,6 +2165,7 @@
         }
 
         const freq = sampleRate / refinedTau;
+        if (freq < 75 || freq > 1200) return { midi: 60, confidence: 0 };
         const midi = 69 + 12 * Math.log2(freq / 440);
         const confidence = Math.max(0, Math.min(1, 1 - minVal));
         return { midi, confidence };
@@ -2143,15 +2173,14 @@
 
       // Self-calibrating peak picker for both clean riffs and compressed distorted guitar stems
       function* pickOnsets(cfg) {
-        const minGapFrames = Math.max(2, Math.round(cfg.minGapSec / frameDur));
-        const attackTimeAlign = (0.64 * fftSize) / sampleRate;
+        const minGapFrames = Math.max(2, Math.ceil(cfg.minGapSec / frameDur));
 
         const runPass = (sensitivityScale) => {
           const events = [];
           let lastFrame = -minGapFrames * 2;
           const promFloor = Math.max(0.012, (promP50 * cfg.p50Mult + promP85 * cfg.p85Mult) * sensitivityScale);
           const ratioMult = 1.0 + (cfg.ratioAboveBase * sensitivityScale);
-          const eGate = energyGate * cfg.energyMult * Math.min(1.0, 0.55 + 0.45 * sensitivityScale);
+          const eGate = Math.max(energyGate, energyGate * cfg.energyMult * Math.min(1, 0.55 + 0.45 * sensitivityScale));
 
           for (let m = 2; m < numFrames - 2; m++) {
             const p = prominence[m];
@@ -2183,8 +2212,8 @@
             const denom = (y0 - 2 * y1 + y2);
             const delta = Math.abs(denom) > 1e-8 ? Math.max(-0.5, Math.min(0.5, 0.5 * (y0 - y2) / denom)) : 0;
 
-            const time = Math.max(0.25, (m + delta) * frameDur + attackTimeAlign);
-            if (time > duration - 0.18) continue;
+            const time = Math.max(0, frameTime(m + delta));
+            if (time >= duration) continue;
 
             events.push({ frame: m, time, strength: p, energy: localEnergy });
             lastFrame = m;
@@ -2213,10 +2242,10 @@
         if (picked.length < Math.min(8, Math.floor(activeDurationSec * 0.5))) {
           const fallbackPeaks = [];
           for (let m = 2; m < numFrames - 2; m++) {
-            if (bandRms[m] < energyGate * 0.4) continue;
+            if (bandRms[m] < energyGate || prominence[m] < 0.012) continue;
             if (smoothFlux[m] >= smoothFlux[m - 1] && smoothFlux[m] >= smoothFlux[m + 1]) {
-              const t = Math.max(0.25, m * frameDur + attackTimeAlign);
-              if (t <= duration - 0.18) {
+              const t = Math.max(0, frameTime(m));
+              if (t < duration) {
                 fallbackPeaks.push({ frame: m, time: t, strength: smoothFlux[m], energy: bandRms[m] });
               }
             }
@@ -2279,27 +2308,23 @@
         const lanes = new Int8Array(events.length);
 
         for (const phrase of phrases) {
-          let cSum = 0;
-          let pSum = 0;
-          let pCnt = 0;
-          for (const idx of phrase) {
-            cSum += events[idx].centroidMidi;
-            if (events[idx].pitchConf >= 0.68) {
-              pSum += events[idx].pitchMidi;
-              pCnt++;
-            }
+          const pitch = phrase.map(idx => events[idx].pitchConf >= 0.76 ? events[idx].pitchMidi : NaN);
+          const centroid = phrase.map((idx, j) => {
+            const a = events[phrase[Math.max(0, j - 1)]], b = events[phrase[Math.min(phrase.length - 1, j + 1)]];
+            return 0.25 * a.centroidMidi + 0.5 * events[idx].centroidMidi + 0.25 * b.centroidMidi;
+          });
+          const corrected = pitch.slice();
+          for (let j = 1; j + 1 < pitch.length; j++) {
+            const d = pitch[j] - (pitch[j - 1] + pitch[j + 1]) / 2;
+            const c = events[phrase[j]].centroidMidi;
+            if (Math.abs(pitch[j - 1] - pitch[j + 1]) < 1 && Math.abs(Math.abs(d) - 12) < 0.8 &&
+                Math.abs(c - events[phrase[j - 1]].centroidMidi) < 1 && Math.abs(c - events[phrase[j + 1]].centroidMidi) < 1)
+              corrected[j] -= Math.sign(d) * 12;
           }
-          const phraseCentroidMean = cSum / phrase.length;
-          const phrasePitchMean = pCnt > 0 ? (pSum / pCnt) : phraseCentroidMean;
-
-          for (const idx of phrase) {
-            const ev = events[idx];
-            if (ev.pitchConf >= 0.68) {
-              contourVals[idx] = ev.pitchMidi - phrasePitchMean;
-            } else {
-              // Low pitch confidence (e.g., distorted power chords): smooth normalized spectral centroid fallback
-              contourVals[idx] = (ev.centroidMidi - phraseCentroidMean) * 0.85;
-            }
+          for (let j = 1; j < phrase.length; j++) {
+            const delta = Number.isFinite(corrected[j]) && Number.isFinite(corrected[j - 1])
+              ? corrected[j] - corrected[j - 1] : 0.85 * (centroid[j] - centroid[j - 1]);
+            contourVals[phrase[j]] = contourVals[phrase[j - 1]] + delta;
           }
 
           let minC = Infinity;
@@ -2312,6 +2337,13 @@
 
           let prevLane = Math.round(((contourVals[phrase[0]] - minC) / span) * 3);
           prevLane = Math.max(0, Math.min(3, prevLane));
+          const first = phrase[0];
+          if (first > 0 && events[first].time - events[first - 1].time <= 0.65) {
+            const cur = events[first], prev = events[first - 1];
+            const delta = Math.min(cur.pitchConf, prev.pitchConf) >= 0.76
+              ? cur.pitchMidi - prev.pitchMidi : 0.85 * (cur.centroidMidi - prev.centroidMidi);
+            prevLane = Math.max(0, Math.min(3, lanes[first - 1] + (Math.abs(delta) < 0.75 ? 0 : Math.sign(delta))));
+          }
           lanes[phrase[0]] = prevLane;
 
           for (let k = 1; k < phrase.length; k++) {
@@ -2325,10 +2357,10 @@
               lane = prevLane;
             } else if (delta > 0) {
               const step = delta > 5.5 ? 2 : 1;
-              lane = Math.min(3, Math.max(prevLane + step, normTarget));
+              lane = Math.min(3, prevLane + step, Math.max(prevLane + 1, normTarget));
             } else {
               const step = delta < -5.5 ? 2 : 1;
-              lane = Math.max(0, Math.min(prevLane - step, normTarget));
+              lane = Math.max(0, prevLane - step, Math.min(prevLane - 1, normTarget));
             }
 
             if (lane === prevLane && Math.abs(delta) >= 1.15) {
@@ -2364,7 +2396,7 @@
             const holdThreshold = Math.max(energyGate * 1.15, peakRms * 0.34);
             const maxEndFrame = Math.min(
               numFrames - 1,
-              Math.floor((Math.min(nextEvTime - 0.08, duration - 0.12)) / frameDur)
+              Math.floor((Math.min(nextEvTime - 0.08, duration - 0.12) - frameOrigin) / frameDur)
             );
 
             let endF = startF;
@@ -2378,7 +2410,7 @@
                 if (dipCount >= 4) break;
               }
             }
-            const candidateDur = (endF - ev.frame) * frameDur;
+            const candidateDur = frameTime(endF) - ev.time;
             if (candidateDur >= 0.26) {
               sustainDur = Math.min(candidateDur, nextEvTime - ev.time - 0.08, duration - ev.time - 0.12);
               if (sustainDur < 0.26) sustainDur = 0;
@@ -2424,8 +2456,8 @@
                 duration - 0.10,
                 i + 1 < laneNotes.length ? laneNotes[i + 1].time - 0.08 : duration - 0.10
               );
-              const clamped = Math.max(0, maxEnd - cur.time);
-              cur.duration = clamped >= 0.26 ? Math.round(clamped * 1000) / 1000 : 0;
+              const clamped = Math.max(0, Math.min(cur.duration, maxEnd - cur.time));
+              cur.duration = clamped >= 0.26 ? Math.floor(clamped * 1000) / 1000 : 0;
             }
           }
         }
@@ -2708,7 +2740,7 @@
       const out = new Float32Array(totalSamples);
 
       // Deterministic PRNG so benchmark results are 100% reproducible
-      let seed = distortedAndNoisy ? 987654321 : 123456789;
+      let seed = 123456789;
       const rand = () => {
         seed = (seed * 1664525 + 1013904223) >>> 0;
         return (seed / 4294967296) * 2 - 1;
@@ -2753,7 +2785,7 @@
         let lp1 = 0, lp2 = 0, hpState = 0, prevN = 0;
         for (let i = 0; i < totalSamples; i++) {
           const driven = out[i] * 5.2;
-          const shaped = Math.tanh(driven + 0.18 * driven * driven) * 0.72;
+          const shaped = Math.tanh(driven) * 0.72;
 
           // Subtle band-limited noise & low drum-like bleed
           const n = rand() * 0.09;
@@ -2762,8 +2794,9 @@
           prevN = lp1;
 
           const t = i / sampleRate;
-          const beatPhase = (t % (60 / 128)) / (60 / 128);
-          const kickBleed = Math.exp(-beatPhase * 18) * Math.sin(2 * Math.PI * 62 * t) * 0.16;
+          const beat = 60 / gt.bpm;
+          const phaseSec = (t - gt.events[0].time) % beat;
+          const kickBleed = t < gt.events[0].time ? 0 : 0.16 * Math.exp(-18 * phaseSec / beat) * Math.sin(2 * Math.PI * 62 * phaseSec);
 
           const mixed = shaped + hpState * 0.65 + kickBleed;
           lp2 = lp2 + 0.55 * (mixed - lp2);
@@ -2781,7 +2814,8 @@
         for (let i = 0; i < totalSamples; i++) out[i] *= norm;
       }
 
-      return { samples: out, sampleRate, groundTruth: gt };
+      const events = gt.events.map(e => ({ ...e, time: Math.floor(e.time * sampleRate) / sampleRate }));
+      return { samples: out, sampleRate, groundTruth: { ...gt, events } };
     }
 
     function encodeMonoWavArrayBuffer(samples, sampleRate) {
@@ -2819,31 +2853,14 @@
     // Deduplicate chord timestamps to onset times and compute +/-50ms Precision / Recall / F1
     function evaluateOnsets(groundTruthEvents, chartNotes, tolSec = 0.050) {
       const gtTimes = groundTruthEvents.map(e => e.time).sort((a, b) => a - b);
-      const detTimes = [];
-      for (const n of chartNotes) {
-        if (detTimes.length === 0 || Math.abs(n.time - detTimes[detTimes.length - 1]) > 0.015) {
-          detTimes.push(n.time);
-        }
-      }
-
-      const usedDet = new Uint8Array(detTimes.length);
-      let hits = 0;
-
-      for (let i = 0; i < gtTimes.length; i++) {
-        let bestJ = -1;
-        let bestErr = tolSec + 1e-6;
-        for (let j = 0; j < detTimes.length; j++) {
-          if (usedDet[j]) continue;
-          const err = Math.abs(detTimes[j] - gtTimes[i]);
-          if (err <= tolSec && err < bestErr) {
-            bestErr = err;
-            bestJ = j;
-          }
-        }
-        if (bestJ >= 0) {
-          usedDet[bestJ] = 1;
-          hits++;
-        }
+      const detTimes = [...new Set(chartNotes.map(n => n.time))].sort((a, b) => a - b);
+      let hits = 0, i = 0, j = 0;
+      while (i < gtTimes.length && j < detTimes.length) {
+        const d = detTimes[j] - gtTimes[i];
+        const tol = tolSec + 4 * Number.EPSILON * Math.max(1, Math.abs(gtTimes[i]), Math.abs(detTimes[j]));
+        if (d < -tol) j++;
+        else if (d > tol) i++;
+        else { hits++; i++; j++; }
       }
 
       const misses = gtTimes.length - hits;
@@ -3100,8 +3117,12 @@
     }
 
     // Exact playback-buffer position right now (works mid-countdown and with a frozen/interrupted context)
+    function liveChartTime() {
+      return game.audioStartOffset + (appState.audioCtx.currentTime - game.audioStartCtxTime) - getAudioOffsetSec();
+    }
+
     function getCurrentAudioPos() {
-      if (game.inCountdown || !game.audioSource || !appState.audioCtx) return game.audioStartOffset;
+      if (!game.audioSource || !appState.audioCtx) return game.audioStartOffset;
       const elapsed = Math.max(0, appState.audioCtx.currentTime - game.audioStartCtxTime);
       return game.audioStartOffset + elapsed;
     }
@@ -3163,16 +3184,22 @@
       }
     }
 
-    function sanitizeChart(rawChart) {
+    function sanitizeChart(rawChart, trackEnd) {
       // Validate & sort so the time-ordered early-exit loops and LANE_COLORS lookups never break
       const valid = [];
       for (const n of rawChart) {
-        if (!n || !Number.isFinite(n.time)) continue;
+        if (!n || !Number.isFinite(n.time) || n.time < 0 || n.time >= trackEnd) continue;
         const lane = Math.round(n.lane);
         if (!(lane >= 0 && lane <= 3)) continue;
         valid.push({ time: n.time, lane, duration: Number.isFinite(n.duration) && n.duration > 0 ? n.duration : 0 });
       }
       valid.sort((a, b) => (a.time - b.time) || (a.lane - b.lane));
+      const end = [trackEnd, trackEnd, trackEnd, trackEnd];
+      for (let i = valid.length - 1; i >= 0; i--) {
+        const n = valid[i];
+        n.duration = Math.min(n.duration, Math.max(0, end[n.lane] - n.time));
+        end[n.lane] = n.time;
+      }
       return valid;
     }
 
@@ -3208,15 +3235,13 @@
         hideLoading();
 
         const rawChart = (song.charts && song.charts[difficulty]) ? song.charts[difficulty] : [];
-        const chart = sanitizeChart(rawChart);
+        const chart = sanitizeChart(rawChart, decoded.duration);
         game.song = song;
         game.difficulty = difficulty;
         game.lookahead = (LOOKAHEAD_BY_DIFF[difficulty] || 2.05) / Math.max(0.5, appState.noteSpeed);
         game.playbackBuffer = decoded;
         game.playbackSongId = song.id;
-        // End on what the player actually hears (a stem can differ in length from the full mix)
-        const lastNoteEnd = chart.length ? chart[chart.length - 1].time + chart[chart.length - 1].duration : 0;
-        game.songDuration = Math.max(decoded.duration || song.duration || 0, lastNoteEnd + 0.3);
+        game.songDuration = decoded.duration;
         game.notes = chart.map((n, idx) => ({
           id: idx,
           time: n.time,
@@ -3293,6 +3318,7 @@
       game.lastFramePerf = nowPerf;
 
       playCountdownTick(false);
+      if (appState.audioCtx?.state === 'running' && !launchAudioFromOffset(game.audioStartOffset, COUNTDOWN_SEC)) return;
 
       if (game.rafId) cancelAnimationFrame(game.rafId);
       game.rafId = requestAnimationFrame(gameLoop);
@@ -3302,26 +3328,26 @@
     function launchAudioFromOffset(offsetSec, delaySec) {
       const ctxAudio = appState.audioCtx;
       stopPlaybackSource();
-      game.inCountdown = false;
-      if (!ctxAudio || !game.playbackBuffer) return;
-      const bufDur = game.playbackBuffer.duration;
-      const startOffset = Math.max(0, Math.min(offsetSec, Math.max(0, bufDur - 0.001)));
+      if (!ctxAudio || !game.playbackBuffer) return false;
+      const startOffset = Math.max(0, Math.min(offsetSec, Math.max(0, game.playbackBuffer.duration - 0.001)));
 
       const src = ctxAudio.createBufferSource();
       src.buffer = game.playbackBuffer;
       src.connect(ctxAudio.destination);
 
       const startAt = ctxAudio.currentTime + Math.max(0, delaySec || 0);
-      // Set the clock anchors first so the chart keeps running in sync even if start() throws
       game.audioStartCtxTime = startAt;
-      game.audioStartOffset = offsetSec;
+      game.audioStartOffset = startOffset;
       try {
         src.start(startAt, startOffset);
         game.audioSource = src;
+        return true;
       } catch (_) {
         try { src.disconnect(); } catch (__) {}
+        pauseGame();
+        showToast('Audio could not start. Tap Resume to retry.', 2600);
+        return false;
       }
-      playCountdownTick(true);
     }
 
     function pauseGame() {
@@ -3439,9 +3465,9 @@
     // never penalised as a stray/early tap (sliding across empty lanes must not break combo).
     function handleLanePress(lane, fromSlide) {
       game.laneFlash[lane] = 1.0;
-      if (!game.active || game.paused || game.inCountdown) return;
-
-      const tNow = game.songTime;
+      if (!game.active || game.paused || !game.audioSource || appState.audioCtx?.state !== 'running') return;
+      const tNow = liveChartTime();
+      if (game.inCountdown && tNow < game.audioStartOffset - getAudioOffsetSec() - TIMING.GOOD) return;
       let bestNote = null;
       let bestAbs = Infinity;
 
@@ -3451,7 +3477,7 @@
         const diff = n.time - tNow;
         if (diff > TIMING.EARLY_MISS) break;
         const absDiff = Math.abs(diff);
-        if (absDiff <= TIMING.EARLY_MISS && absDiff < bestAbs) {
+        if (diff >= -TIMING.GOOD && absDiff <= TIMING.EARLY_MISS && absDiff < bestAbs) {
           bestAbs = absDiff;
           bestNote = n;
         }
@@ -3509,7 +3535,7 @@
       const sus = game.activeSustains[lane];
       if (!sus) return;
       const tailEnd = sus.time + sus.duration;
-      if (game.songTime < tailEnd - TIMING.SUSTAIN_GRACE) {
+      if (liveChartTime() < tailEnd - TIMING.SUSTAIN_GRACE) {
         // Early sustain release: break combo/multiplier and dim sustain flame
         sus.holding = false;
         sus.sustainBroken = true;
@@ -3637,32 +3663,35 @@
       // Chart clock = playback-buffer position - audio offset, in BOTH phases, so the countdown hands
       // over to the audio clock with no jump and Pause/Resume restarts at the exact buffer position.
       if (game.inCountdown) {
-        const remSec = (game.countdownEndPerf - nowPerf) / 1000;
+        const ac = appState.audioCtx;
+        const wallRem = (game.countdownEndPerf - performance.now()) / 1000;
+        if (!game.audioSource && ac?.state === 'running' &&
+            !launchAudioFromOffset(game.audioStartOffset, Math.max(0, wallRem))) return;
+        const remSec = game.audioSource && ac?.state === 'running' ? game.audioStartCtxTime - ac.currentTime : wallRem;
         const nextNum = Math.ceil(remSec / 0.65);
         if (nextNum < game.countdownValue && nextNum >= 1) {
           game.countdownValue = nextNum;
           playCountdownTick(false);
         }
-        game.songTime = game.audioStartOffset - Math.max(0, remSec) - getAudioOffsetSec();
-        if (remSec <= AUDIO_START_LEAD) {
-          const ac = appState.audioCtx;
-          if (!ac || ac.state !== 'running') {
-            // Context still locked/interrupted: wait in Pause so the next tap can resume it
-            pauseGame();
-            showToast('Tap Resume to start audio.', 2600);
-            return;
-          }
-          // Schedule the source to begin exactly when the countdown reaches zero
-          launchAudioFromOffset(game.audioStartOffset, Math.max(0, remSec));
+        game.songTime = game.audioSource ? liveChartTime() : game.audioStartOffset - Math.max(0, remSec) - getAudioOffsetSec();
+        if (ac?.state !== 'running' && (game.audioSource || remSec <= AUDIO_START_LEAD)) {
+          pauseGame();
+          showToast('Tap Resume to start audio.', 2600);
+          return;
+        }
+        if (game.audioSource && remSec <= 0) {
+          game.inCountdown = false;
+          playCountdownTick(true);
         }
       } else {
         const ctxAudio = appState.audioCtx;
         if (!ctxAudio || ctxAudio.state !== 'running') {
           // currentTime is frozen (interrupted / suspended): freeze in Pause instead of drifting
           pauseGame();
+          showToast('Audio was interrupted — tap Resume to continue.', 3200);
           return;
         }
-        game.songTime = game.audioStartOffset + (ctxAudio.currentTime - game.audioStartCtxTime) - getAudioOffsetSec();
+        game.songTime = liveChartTime();
 
         // Check passed missed notes
         for (let i = 0; i < game.notes.length; i++) {
@@ -4533,7 +4562,7 @@
         setP('Benchmark complete!', 100);
 
         document.getElementById('bench-meta').textContent =
-          `Ground Truth: ${m1.gtCount} onsets (128 BPM) • Estimated BPM: ${cleanChart.bpm} (Clean) / ${noisyChart.bpm} (Noisy)`;
+          `Ground Truth: ${m1.gtCount} onsets (128 BPM) • Estimated BPM: ${cleanChart.bpm.toFixed(1)} (Clean) / ${noisyChart.bpm.toFixed(1)} (Noisy)`;
 
         const fillPass = (prefix, m) => {
           document.getElementById(`${prefix}-gt`).textContent = m.gtCount;

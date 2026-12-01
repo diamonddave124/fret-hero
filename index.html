@@ -309,7 +309,7 @@
 
     .speed-pills {
       display: grid;
-      grid-template-columns: repeat(4, 1fr);
+      grid-template-columns: repeat(5, 1fr);
       gap: 6px;
       background: rgba(0, 0, 0, 0.3);
       padding: 4px;
@@ -1004,10 +1004,11 @@
             <span id="lib-speed-val" class="offset-value">1.0x (GH3)</span>
           </div>
           <div id="lib-speed-pills" class="speed-pills">
-            <button class="speed-pill" data-speed="0.75">0.75x Chill</button>
+            <button class="speed-pill" data-speed="0.5">0.5x</button>
+            <button class="speed-pill" data-speed="0.75">0.75x</button>
             <button class="speed-pill active" data-speed="1">1.0x GH3</button>
-            <button class="speed-pill" data-speed="1.25">1.25x Fast</button>
-            <button class="speed-pill" data-speed="1.5">1.5x Hyper</button>
+            <button class="speed-pill" data-speed="1.25">1.25x</button>
+            <button class="speed-pill" data-speed="1.5">1.5x</button>
           </div>
         </div>
 
@@ -1153,6 +1154,7 @@
             <span id="pause-speed-val" class="offset-value">1.0x (GH3)</span>
           </div>
           <div id="pause-speed-pills" class="speed-pills">
+            <button class="speed-pill" data-speed="0.5">0.5x</button>
             <button class="speed-pill" data-speed="0.75">0.75x</button>
             <button class="speed-pill active" data-speed="1">1.0x</button>
             <button class="speed-pill" data-speed="1.25">1.25x</button>
@@ -1309,13 +1311,14 @@
       SUSTAIN_GRACE: 0.125  // Releasing within 125ms of tail end completes cleanly
     };
 
-    // GH3-style highway visibility windows (seconds at 1.0x speed): notes travel a little
-    // faster on every step up, like GH3. Easy/Hard/Expert keep their calibrated values.
+    // Highway travel time (top of highway -> strike line, seconds at 1.0x) measured from GH3
+    // footage of two songs, all four difficulties side by side (1.23-1.27 / 0.80-0.93 / 0.80 /
+    // 0.60-0.65 s). The method recovered FretForge's own settings within ~3%.
     const LOOKAHEAD_BY_DIFF = {
-      easy: 2.45,
-      medium: 2.25,
-      hard: 2.05,
-      expert: 1.75
+      easy: 1.25,
+      medium: 0.87,
+      hard: 0.80,
+      expert: 0.62
     };
 
     const DIFFICULTIES = ['easy', 'medium', 'hard', 'expert'];
@@ -2527,7 +2530,7 @@
 
       if (reportProgress) reportProgress('Mapping melodic phrase contours & sustains...', 78);
 
-      // Density ladder modelled on GH3 (Easy ~28%, Medium ~51%, Hard ~75% of Expert onsets).
+      // Density ladder measured from GH3 footage (Easy ~40%, Medium ~60%, Hard ~82% of Expert onsets).
       // Easy/Medium pick their own onsets; Hard is derived from Expert (below).
       const profiles = {
         expert: {
@@ -2580,9 +2583,10 @@
         }
         return out;
       }
-      const hardEvents = yield* reduceToShare(0.75, 0.10, 0.18);
-      const mediumEvents = yield* reduceToShare(0.51, 0.18, 0.45);
-      const easyEvents = yield* reduceToShare(0.28, 0.36, 0.95);
+      // Shares of Expert onsets measured in GH3 footage (Easy ~41%, Medium ~59%, Hard ~83%)
+      const hardEvents = yield* reduceToShare(0.82, 0.10, 0.18);
+      const mediumEvents = yield* reduceToShare(0.60, 0.18, 0.45);
+      const easyEvents = yield* reduceToShare(0.40, 0.30, 0.95);
 
       const expertLanes = computeLanes(expertEvents, 3);
       const laneOfEvent = new Map(expertEvents.map((ev, i) => [ev, expertLanes[i]]));
@@ -3328,9 +3332,9 @@
       const horizonY = h * 0.155;
       const hitY = h * 0.835;
       const hitHalfW = Math.min(w * 0.455, 224);
-      // Gentle 2.6:1 taper so notes read clearly from horizon all the way to the receptors
+      // GH3-like 3.1:1 taper between the strike line and the far end of the highway
       const Z_HIT = 1.0;
-      const Z_FAR = 2.60;
+      const Z_FAR = 3.10; // GH3 highway taper measured from footage (~3.0-3.2)
       const scaleFar = Z_HIT / Z_FAR;
       return { w, h, centerX, horizonY, hitY, hitHalfW, Z_HIT, Z_FAR, scaleFar };
     }
@@ -4807,7 +4811,7 @@
       appState.audioOffsetMs = Number.isFinite(savedOffset) ? Math.max(-200, Math.min(250, savedOffset)) : 0;
 
       const savedSpeed = parseFloat(safeGetLS(SPEED_STORAGE_KEY, '1'));
-      appState.noteSpeed = [0.75, 1, 1.25, 1.5].includes(savedSpeed) ? savedSpeed : 1.0;
+      appState.noteSpeed = [0.5, 0.75, 1, 1.25, 1.5].includes(savedSpeed) ? savedSpeed : 1.0;
 
       const syncOffsetUI = (val) => {
         appState.audioOffsetMs = val;

@@ -1311,14 +1311,17 @@
       SUSTAIN_GRACE: 0.125  // Releasing within 125ms of tail end completes cleanly
     };
 
-    // Highway travel time (top of highway -> strike line, seconds at 1.0x) measured from GH3
-    // footage of two songs, all four difficulties side by side (1.23-1.27 / 0.80-0.93 / 0.80 /
-    // 0.60-0.65 s). The method recovered FretForge's own settings within ~3%.
+    // Highway travel time (top of highway -> strike line, seconds at 1.0x), matched to how fast
+    // GH3 *looks*, not its raw on-screen time. Measured from GH3 footage (Slow Ride + one more
+    // song, all four difficulties side by side): GH3 shows notes for 1.25 / 0.87 / 0.80 / 0.62 s.
+    // On a TV viewed from the couch its highway spans ~8 deg of view; this phone highway at ~30 cm
+    // spans ~20 deg, so the same on-screen time would look ~2.6x faster here. Scaling by 2.6 keeps
+    // the notes' apparent speed at the strike line equal to GH3 on a TV.
     const LOOKAHEAD_BY_DIFF = {
-      easy: 1.25,
-      medium: 0.87,
-      hard: 0.80,
-      expert: 0.62
+      easy: 3.25,
+      medium: 2.25,
+      hard: 2.05,
+      expert: 1.6
     };
 
     const DIFFICULTIES = ['easy', 'medium', 'hard', 'expert'];

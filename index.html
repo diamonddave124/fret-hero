@@ -48,6 +48,9 @@
       overscroll-behavior: none;
       touch-action: none;
       background: radial-gradient(circle at 50% 0%, #151f3e 0%, #070a14 68%);
+      /* Solid colour behind the gradient: iOS paints any area the page doesn't cover (home
+         indicator strip, toolbar / overscroll areas) with background-color, which was white */
+      background-color: #070a14;
       color: var(--text);
       font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
       -webkit-font-smoothing: antialiased;
@@ -64,9 +67,14 @@
     }
 
     #app {
-      position: relative;
+      /* Pinned to all four screen edges: with viewport-fit=cover this reaches under the home
+         indicator in Home Screen mode, where a 100%-height layout could stop short of it */
+      position: fixed;
+      top: 0;
+      bottom: 0;
+      left: 0;
+      right: 0;
       width: 100%;
-      height: 100%;
       max-width: 520px;
       margin: 0 auto;
       overflow: hidden;

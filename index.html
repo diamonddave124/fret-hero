@@ -309,7 +309,7 @@
 
     .speed-pills {
       display: grid;
-      grid-template-columns: repeat(4, 1fr);
+      grid-template-columns: repeat(5, 1fr);
       gap: 6px;
       background: rgba(0, 0, 0, 0.3);
       padding: 4px;
@@ -1004,10 +1004,11 @@
             <span id="lib-speed-val" class="offset-value">1.0x (GH3)</span>
           </div>
           <div id="lib-speed-pills" class="speed-pills">
-            <button class="speed-pill" data-speed="0.75">0.75x Chill</button>
+            <button class="speed-pill" data-speed="0.5">0.5x</button>
+            <button class="speed-pill" data-speed="0.75">0.75x</button>
             <button class="speed-pill active" data-speed="1">1.0x GH3</button>
-            <button class="speed-pill" data-speed="1.25">1.25x Fast</button>
-            <button class="speed-pill" data-speed="1.5">1.5x Hyper</button>
+            <button class="speed-pill" data-speed="1.25">1.25x</button>
+            <button class="speed-pill" data-speed="1.5">1.5x</button>
           </div>
         </div>
 
@@ -1153,6 +1154,7 @@
             <span id="pause-speed-val" class="offset-value">1.0x (GH3)</span>
           </div>
           <div id="pause-speed-pills" class="speed-pills">
+            <button class="speed-pill" data-speed="0.5">0.5x</button>
             <button class="speed-pill" data-speed="0.75">0.75x</button>
             <button class="speed-pill active" data-speed="1">1.0x</button>
             <button class="speed-pill" data-speed="1.25">1.25x</button>
@@ -1309,13 +1311,17 @@
       SUSTAIN_GRACE: 0.125  // Releasing within 125ms of tail end completes cleanly
     };
 
-    // GH3-style highway visibility windows (seconds at 1.0x speed): notes travel a little
-    // faster on every step up, like GH3. Easy/Hard/Expert keep their calibrated values.
+    // Highway travel time (top of highway -> strike line, seconds at 1.0x), matched to how fast
+    // GH3 *looks*, not its raw on-screen time. Measured from GH3 footage (Slow Ride + one more
+    // song, all four difficulties side by side): GH3 shows notes for 1.25 / 0.87 / 0.80 / 0.62 s.
+    // On a TV viewed from the couch its highway spans ~8 deg of view; this phone highway at ~30 cm
+    // spans ~20 deg, so the same on-screen time would look ~2.6x faster here. Scaling by 2.6 keeps
+    // the notes' apparent speed at the strike line equal to GH3 on a TV.
     const LOOKAHEAD_BY_DIFF = {
-      easy: 2.45,
+      easy: 3.25,
       medium: 2.25,
       hard: 2.05,
-      expert: 1.75
+      expert: 1.6
     };
 
     const DIFFICULTIES = ['easy', 'medium', 'hard', 'expert'];
@@ -1430,7 +1436,19 @@
 
     // MUST be called synchronously inside a direct user tap handler the first time (iOS NotAllowedError).
     // Recovers from 'suspended' AND iOS-only 'interrupted' states, and recreates a 'closed' context.
-    function getAudioContext() {
+    // fresh=true (Play / Restart / Resume taps only): discard the old context and build a new one
+    // inside the gesture. iOS can leave a context reporting 'running' with a frozen clock (after a
+    // Re-Chart, screen recording, app switch or route change); a new context always starts clean.
+    function getAudioContext(fresh) {
+      if (fresh && appState.audioCtx) {
+        const old = appState.audioCtx;
+        appState.audioCtx = null;
+        try { old.onstatechange = null; } catch (_) {}
+        try {
+          const p = old.close();
+          if (p && typeof p.catch === 'function') p.catch(() => {});
+        } catch (_) { /* already closed */ }
+      }
       if (!appState.audioCtx || appState.audioCtx.state === 'closed') {
         const AudioCtx = window.AudioContext || window.webkitAudioContext;
         if (!AudioCtx) throw new Error('Web Audio is not supported in this browser.');
@@ -2515,7 +2533,7 @@
 
       if (reportProgress) reportProgress('Mapping melodic phrase contours & sustains...', 78);
 
-      // Density ladder modelled on GH3 (Easy ~28%, Medium ~51%, Hard ~75% of Expert onsets).
+      // Density ladder measured from GH3 footage (Easy ~40%, Medium ~60%, Hard ~82% of Expert onsets).
       // Easy/Medium pick their own onsets; Hard is derived from Expert (below).
       const profiles = {
         expert: {
@@ -2568,9 +2586,10 @@
         }
         return out;
       }
-      const hardEvents = yield* reduceToShare(0.75, 0.10, 0.18);
-      const mediumEvents = yield* reduceToShare(0.51, 0.18, 0.45);
-      const easyEvents = yield* reduceToShare(0.28, 0.36, 0.95);
+      // Shares of Expert onsets measured in GH3 footage (Easy ~41%, Medium ~59%, Hard ~83%)
+      const hardEvents = yield* reduceToShare(0.82, 0.10, 0.18);
+      const mediumEvents = yield* reduceToShare(0.60, 0.18, 0.45);
+      const easyEvents = yield* reduceToShare(0.40, 0.30, 0.95);
 
       const expertLanes = computeLanes(expertEvents, 3);
       const laneOfEvent = new Map(expertEvents.map((ev, i) => [ev, expertLanes[i]]));
@@ -3076,6 +3095,8 @@
       audioStartCtxTime: 0,
       audioStartOffset: 0,   // playback-buffer position (s) the current/next source starts from
       pausedAudioPos: 0,     // exact playback-buffer position captured at pause
+      ctxLastTime: -1,       // last AudioContext.currentTime seen by the frame loop
+      ctxAdvancePerf: 0,     // performance.now() when that clock last moved
       songTime: 0,           // chart clock = buffer position - audio offset
       canvasRect: null,
       hudCache: { score: '', acc: '', timer: '' },
@@ -3314,9 +3335,9 @@
       const horizonY = h * 0.155;
       const hitY = h * 0.835;
       const hitHalfW = Math.min(w * 0.455, 224);
-      // Gentle 2.6:1 taper so notes read clearly from horizon all the way to the receptors
+      // GH3-like 3.1:1 taper between the strike line and the far end of the highway
       const Z_HIT = 1.0;
-      const Z_FAR = 2.60;
+      const Z_FAR = 3.10; // GH3 highway taper measured from footage (~3.0-3.2)
       const scaleFar = Z_HIT / Z_FAR;
       return { w, h, centerX, horizonY, hitY, hitHalfW, Z_HIT, Z_FAR, scaleFar };
     }
@@ -3362,6 +3383,18 @@
     }
 
     // Exact playback-buffer position right now (works mid-countdown and with a frozen/interrupted context)
+    // iOS can report state 'running' while currentTime never moves. Track real progress.
+    const AUDIO_STALL_MS = 500;
+    function trackAudioClock(ac, nowPerf) {
+      if (ac && ac.currentTime !== game.ctxLastTime) {
+        game.ctxLastTime = ac.currentTime;
+        game.ctxAdvancePerf = nowPerf;
+      }
+    }
+    function audioClockHealthy(ac, nowPerf) {
+      return !!ac && ac.state === 'running' && (nowPerf - game.ctxAdvancePerf) <= AUDIO_STALL_MS;
+    }
+
     function liveChartTime() {
       return game.audioStartOffset + (appState.audioCtx.currentTime - game.audioStartCtxTime) - getAudioOffsetSec();
     }
@@ -3456,8 +3489,10 @@
       }
       game.loading = true;
       try {
-        // Synchronous inside the Play / Restart / Play Again tap: creates or resumes the context
-        getAudioContext();
+        // Synchronous inside the Play / Restart / Play Again tap: build a fresh, unlocked context
+        // (stop the old source first: it belongs to the context being replaced)
+        stopPlaybackSource();
+        getAudioContext(true);
 
         // Freeze any previous run (Restart from Pause) before awaiting anything
         game.active = false;
@@ -3561,6 +3596,9 @@
       // Same formula as the live clock, so there is no jump when the audio source takes over
       game.songTime = game.audioStartOffset - COUNTDOWN_SEC - getAudioOffsetSec();
       game.lastFramePerf = nowPerf;
+      // Grace period for the clock to start moving after a (fresh) context resumes
+      game.ctxLastTime = appState.audioCtx ? appState.audioCtx.currentTime : -1;
+      game.ctxAdvancePerf = nowPerf;
 
       playCountdownTick(false);
       if (appState.audioCtx?.state === 'running' && !launchAudioFromOffset(game.audioStartOffset, COUNTDOWN_SEC)) return;
@@ -3614,8 +3652,9 @@
 
     function resumeGame() {
       if (!game.active || !game.paused) return;
-      // Direct tap: resume a suspended/interrupted context synchronously (NotAllowedError-safe)
-      try { getAudioContext(); } catch (_) { /* surfaced on launch */ }
+      // Direct tap: a fresh context created synchronously in the gesture (NotAllowedError-safe and
+      // immune to a context that iOS left frozen or 'interrupted')
+      try { getAudioContext(true); } catch (_) { /* surfaced on launch */ }
       game.lookahead = (LOOKAHEAD_BY_DIFF[game.difficulty] || 2.05) / Math.max(0.5, appState.noteSpeed);
       document.getElementById('overlay-pause').classList.remove('visible');
       beginCountdownAndPlay(game.pausedAudioPos);
@@ -3894,7 +3933,20 @@
     /* =========================================================================
        8. 60FPS HIGH-DPI 3D FRETBOARD, RECEPTORS, NOTES, FLAMES & SOLO HUD RENDERER
        ========================================================================= */
+    // Any exception inside a frame used to silently kill the requestAnimationFrame chain (frozen
+    // screen). Now it pauses and shows the message so on-device problems are visible.
     function gameLoop(nowPerf) {
+      try {
+        gameLoopStep(nowPerf);
+      } catch (err) {
+        if (game.rafId) cancelAnimationFrame(game.rafId);
+        game.rafId = null;
+        try { pauseGame(); } catch (_) {}
+        showToast(`Game error: ${(err && err.message) || err}`, 6000);
+      }
+    }
+
+    function gameLoopStep(nowPerf) {
       if (!game.active || game.paused) return;
 
       const dtFrame = Math.min(0.05, Math.max(0.001, (nowPerf - game.lastFramePerf) / 1000));
@@ -3904,30 +3956,43 @@
       // Chart clock = playback-buffer position - audio offset, in BOTH phases, so the countdown hands
       // over to the audio clock with no jump and Pause/Resume restarts at the exact buffer position.
       if (game.inCountdown) {
+        // The 3-2-1 always runs on the wall clock, so a stuck audio clock can never freeze it.
         const ac = appState.audioCtx;
+        trackAudioClock(ac, nowPerf);
+        const audioOk = audioClockHealthy(ac, nowPerf);
         const wallRem = (game.countdownEndPerf - performance.now()) / 1000;
-        if (!game.audioSource && ac?.state === 'running' &&
-            !launchAudioFromOffset(game.audioStartOffset, Math.max(0, wallRem))) return;
-        const remSec = game.audioSource && ac?.state === 'running' ? game.audioStartCtxTime - ac.currentTime : wallRem;
+        if (audioOk) {
+          // (Re)schedule the source to begin exactly at countdown zero. Re-aligns if the audio clock
+          // started late (common right after an iOS resume); a not-yet-started source is inaudible.
+          const audioRem = game.audioSource ? game.audioStartCtxTime - ac.currentTime : null;
+          if (audioRem === null || (wallRem > 0 && Math.abs(audioRem - wallRem) > 0.08)) {
+            if (!launchAudioFromOffset(game.audioStartOffset, Math.max(0, wallRem))) return;
+          }
+        }
+        const remSec = audioOk && game.audioSource ? game.audioStartCtxTime - ac.currentTime : wallRem;
         const nextNum = Math.ceil(remSec / 0.65);
         if (nextNum < game.countdownValue && nextNum >= 1) {
           game.countdownValue = nextNum;
           playCountdownTick(false);
         }
-        game.songTime = game.audioSource ? liveChartTime() : game.audioStartOffset - Math.max(0, remSec) - getAudioOffsetSec();
-        if (ac?.state !== 'running' && (game.audioSource || remSec <= AUDIO_START_LEAD)) {
+        game.songTime = audioOk && game.audioSource
+          ? liveChartTime()
+          : game.audioStartOffset - Math.max(0, wallRem) - getAudioOffsetSec();
+        if (!audioOk && wallRem <= AUDIO_START_LEAD) {
+          // Audio never came up: wait in Pause; the Resume tap builds a fresh context
           pauseGame();
-          showToast('Tap Resume to start audio.', 2600);
+          showToast('Audio did not start — tap Resume to try again.', 3200);
           return;
         }
-        if (game.audioSource && remSec <= 0) {
+        if (audioOk && game.audioSource && remSec <= 0) {
           game.inCountdown = false;
           playCountdownTick(true);
         }
       } else {
         const ctxAudio = appState.audioCtx;
-        if (!ctxAudio || ctxAudio.state !== 'running') {
-          // currentTime is frozen (interrupted / suspended): freeze in Pause instead of drifting
+        trackAudioClock(ctxAudio, nowPerf);
+        if (!audioClockHealthy(ctxAudio, nowPerf)) {
+          // Clock interrupted, suspended or frozen: freeze in Pause instead of drifting
           pauseGame();
           showToast('Audio was interrupted — tap Resume to continue.', 3200);
           return;
@@ -4749,7 +4814,7 @@
       appState.audioOffsetMs = Number.isFinite(savedOffset) ? Math.max(-200, Math.min(250, savedOffset)) : 0;
 
       const savedSpeed = parseFloat(safeGetLS(SPEED_STORAGE_KEY, '1'));
-      appState.noteSpeed = [0.75, 1, 1.25, 1.5].includes(savedSpeed) ? savedSpeed : 1.0;
+      appState.noteSpeed = [0.5, 0.75, 1, 1.25, 1.5].includes(savedSpeed) ? savedSpeed : 1.0;
 
       const syncOffsetUI = (val) => {
         appState.audioOffsetMs = val;

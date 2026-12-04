@@ -48,6 +48,9 @@
       overscroll-behavior: none;
       touch-action: none;
       background: radial-gradient(circle at 50% 0%, #151f3e 0%, #070a14 68%);
+      /* Solid colour behind the gradient: iOS paints any area the page doesn't cover (home
+         indicator strip, toolbar / overscroll areas) with background-color, which was white */
+      background-color: #070a14;
       color: var(--text);
       font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
       -webkit-font-smoothing: antialiased;
@@ -64,9 +67,14 @@
     }
 
     #app {
-      position: relative;
+      /* Pinned to all four screen edges: with viewport-fit=cover this reaches under the home
+         indicator in Home Screen mode, where a 100%-height layout could stop short of it */
+      position: fixed;
+      top: 0;
+      bottom: 0;
+      left: 0;
+      right: 0;
       width: 100%;
-      height: 100%;
       max-width: 520px;
       margin: 0 auto;
       overflow: hidden;
@@ -1186,7 +1194,7 @@
             <div id="res-score" class="stat-val" style="font-size:18px;color:#ffd21f;">0</div>
           </div>
           <div class="result-tile">
-            <div class="stat-label">Accuracy</div>
+            <div class="stat-label">Notes Hit</div>
             <div id="res-acc" class="stat-val" style="font-size:18px;color:#7effad;">100.0%</div>
           </div>
           <div class="result-tile">
@@ -1194,8 +1202,8 @@
             <div id="res-streak" class="stat-val">0</div>
           </div>
           <div class="result-tile">
-            <div class="stat-label">Perfect / Good / Miss</div>
-            <div id="res-breakdown" class="stat-val" style="font-size:12px;">0 / 0 / 0</div>
+            <div class="stat-label">Notes Hit / Missed</div>
+            <div id="res-breakdown" class="stat-val" style="font-size:14px;">0 / 0</div>
           </div>
         </div>
 
@@ -1305,9 +1313,7 @@
     ];
 
     const TIMING = {
-      PERFECT: 0.055,       // +/- 55 ms
-      GOOD: 0.110,          // +/- 110 ms
-      EARLY_MISS: 0.165,    // Tapping 110-165ms early counts as miss
+      GOOD: 0.110,          // +/- 110 ms hit window (every hit inside it counts the same)
       SUSTAIN_GRACE: 0.125  // Releasing within 125ms of tail end completes cleanly
     };
 
@@ -2343,95 +2349,204 @@
       }
 
       // Relative phrase-contour lane mapping (Lanes 0..3) + sustain detection + chords
-      // Relative phrase-contour lane mapping (computed once on the Expert onsets)
-      function computeLanes(events, topLane) {
-        if (events.length === 0) return new Int8Array(0);
-
-        // Partition into musical phrases separated by > 0.65s gaps or 12-note windows
-        const phrases = [];
-        let curPhrase = [0];
-        for (let i = 1; i < events.length; i++) {
-          if (events[i].time - events[i - 1].time > 0.65 || curPhrase.length >= 12) {
-            phrases.push(curPhrase);
-            curPhrase = [i];
-          } else {
-            curPhrase.push(i);
+      // ---- Pitch-aware lane mapping ---------------------------------------------------------
+      // Each onset gets its root pitch class (harmonic summation, robust to distorted power chords
+      // and octave errors) and a 12-bin chroma profile. Different notes then move to a different
+      // button (up for higher, down for lower), repeated notes stay on the same button, and runs
+      // that would leave the highway restart from the other side instead of piling up on one lane.
+      const P_N = 2048, P_FFT = 4096, P_HALF = P_FFT >> 1;
+      const pRev = new Uint32Array(P_FFT);
+      {
+        let pb = 0;
+        for (let t = P_FFT; t > 1; t >>= 1) pb++;
+        for (let i = 0; i < P_FFT; i++) {
+          let r = 0, x = i;
+          for (let k = 0; k < pb; k++) { r = (r << 1) | (x & 1); x >>= 1; }
+          pRev[i] = r;
+        }
+      }
+      const pCos = new Float32Array(P_HALF), pSin = new Float32Array(P_HALF);
+      for (let i = 0; i < P_HALF; i++) {
+        const ang = (-2 * Math.PI * i) / P_FFT;
+        pCos[i] = Math.cos(ang);
+        pSin[i] = Math.sin(ang);
+      }
+      const pRe = new Float32Array(P_FFT), pIm = new Float32Array(P_FFT), pMag = new Float32Array(P_HALF + 1);
+      function pitchFFT() {
+        for (let i = 0; i < P_FFT; i++) {
+          const j = pRev[i];
+          if (j > i) {
+            let tmp = pRe[i]; pRe[i] = pRe[j]; pRe[j] = tmp;
+            tmp = pIm[i]; pIm[i] = pIm[j]; pIm[j] = tmp;
           }
         }
-        phrases.push(curPhrase);
-
-        const contourVals = new Float32Array(events.length);
-        const lanes = new Int8Array(events.length);
-
-        for (const phrase of phrases) {
-          const pitch = phrase.map(idx => events[idx].pitchConf >= 0.76 ? events[idx].pitchMidi : NaN);
-          const centroid = phrase.map((idx, j) => {
-            const a = events[phrase[Math.max(0, j - 1)]], b = events[phrase[Math.min(phrase.length - 1, j + 1)]];
-            return 0.25 * a.centroidMidi + 0.5 * events[idx].centroidMidi + 0.25 * b.centroidMidi;
-          });
-          const corrected = pitch.slice();
-          for (let j = 1; j + 1 < pitch.length; j++) {
-            const d = pitch[j] - (pitch[j - 1] + pitch[j + 1]) / 2;
-            const c = events[phrase[j]].centroidMidi;
-            if (Math.abs(pitch[j - 1] - pitch[j + 1]) < 1 && Math.abs(Math.abs(d) - 12) < 0.8 &&
-                Math.abs(c - events[phrase[j - 1]].centroidMidi) < 1 && Math.abs(c - events[phrase[j + 1]].centroidMidi) < 1)
-              corrected[j] -= Math.sign(d) * 12;
-          }
-          for (let j = 1; j < phrase.length; j++) {
-            const delta = Number.isFinite(corrected[j]) && Number.isFinite(corrected[j - 1])
-              ? corrected[j] - corrected[j - 1] : 0.85 * (centroid[j] - centroid[j - 1]);
-            contourVals[phrase[j]] = contourVals[phrase[j - 1]] + delta;
-          }
-
-          let minC = Infinity;
-          let maxC = -Infinity;
-          for (const idx of phrase) {
-            if (contourVals[idx] < minC) minC = contourVals[idx];
-            if (contourVals[idx] > maxC) maxC = contourVals[idx];
-          }
-          const span = Math.max(2.0, maxC - minC);
-
-          let prevLane = Math.round(((contourVals[phrase[0]] - minC) / span) * topLane);
-          prevLane = Math.max(0, Math.min(topLane, prevLane));
-          const first = phrase[0];
-          if (first > 0 && events[first].time - events[first - 1].time <= 0.65) {
-            const cur = events[first], prev = events[first - 1];
-            const delta = Math.min(cur.pitchConf, prev.pitchConf) >= 0.76
-              ? cur.pitchMidi - prev.pitchMidi : 0.85 * (cur.centroidMidi - prev.centroidMidi);
-            prevLane = Math.max(0, Math.min(topLane, lanes[first - 1] + (Math.abs(delta) < 0.75 ? 0 : Math.sign(delta))));
-          }
-          lanes[phrase[0]] = prevLane;
-
-          for (let k = 1; k < phrase.length; k++) {
-            const idx = phrase[k];
-            const prevIdx = phrase[k - 1];
-            const delta = contourVals[idx] - contourVals[prevIdx];
-            const normTarget = Math.round(((contourVals[idx] - minC) / span) * topLane);
-
-            let lane = prevLane;
-            if (Math.abs(delta) < 0.75) {
-              lane = prevLane;
-            } else if (delta > 0) {
-              const step = delta > 5.5 ? 2 : 1;
-              lane = Math.min(topLane, prevLane + step, Math.max(prevLane + 1, normTarget));
-            } else {
-              const step = delta < -5.5 ? 2 : 1;
-              lane = Math.max(0, prevLane - step, Math.min(prevLane - 1, normTarget));
+        for (let size = 2; size <= P_FFT; size <<= 1) {
+          const half = size >> 1, step = P_FFT / size;
+          for (let i = 0; i < P_FFT; i += size) {
+            for (let j = 0; j < half; j++) {
+              const k = j * step, wr = pCos[k], wi = pSin[k];
+              const i1 = i + j, i2 = i1 + half;
+              const tr = wr * pRe[i2] - wi * pIm[i2];
+              const ti = wr * pIm[i2] + wi * pRe[i2];
+              pRe[i2] = pRe[i1] - tr; pIm[i2] = pIm[i1] - ti;
+              pRe[i1] += tr; pIm[i1] += ti;
             }
-
-            if (lane === prevLane && Math.abs(delta) >= 1.15) {
-              lane = delta > 0 ? Math.min(topLane, prevLane + 1) : Math.max(0, prevLane - 1);
-            }
-
-            lanes[idx] = lane;
-            prevLane = lane;
           }
+        }
+      }
+      const pBinHz = sampleRate / P_FFT;
+      const pkLo = Math.max(2, Math.floor(60 / pBinHz));
+      const pkHi = Math.min(P_HALF - 2, Math.floor(2000 / pBinHz));
+      const binPc = new Int8Array(P_HALF + 1);
+      for (let k = pkLo; k <= pkHi; k++) {
+        binPc[k] = ((Math.round(69 + 12 * Math.log2((k * pBinHz) / 440)) % 12) + 12) % 12;
+      }
+
+      // Root of the note/chord = lowest strong spectral peak (the bass of a power chord), with a
+      // check for a weak fundamental a 12th below. Chroma is built from real peaks only, so the
+      // broadband fill of heavy distortion doesn't make every chord look alike.
+      function analyzeNotePitch(ev, nextTime) {
+        const start = Math.floor((ev.time + 0.012) * sampleRate);
+        let len = Math.min(P_N, samples.length - start);
+        if (nextTime !== null) len = Math.min(len, Math.floor((nextTime - ev.time - 0.012) * sampleRate));
+        if (start < 0 || len < 256) return null;
+        pRe.fill(0); pIm.fill(0);
+        for (let i = 0; i < len; i++) {
+          pRe[i] = samples[start + i] * 0.5 * (1 - Math.cos((2 * Math.PI * i) / (len - 1)));
+        }
+        pitchFFT();
+        let mx = 0;
+        for (let k = 0; k <= P_HALF; k++) {
+          const mg = Math.hypot(pRe[k], pIm[k]);
+          pMag[k] = mg;
+          if (k >= pkLo && k <= pkHi && mg > mx) mx = mg;
+        }
+        if (mx < 1e-7) return null;
+        const peakAt = (k) => pMag[k] > pMag[k - 1] && pMag[k] >= pMag[k + 1];
+        const refine = (k) => {
+          const a = pMag[k - 1], b = pMag[k], c = pMag[k + 1];
+          const den = a - 2 * b + c;
+          return k + (Math.abs(den) > 1e-12 ? Math.max(-0.5, Math.min(0.5, 0.5 * (a - c) / den)) : 0);
+        };
+        const chroma = new Float32Array(12);
+        let rootBin = -1;
+        for (let k = pkLo; k <= pkHi; k++) {
+          if (!peakAt(k) || pMag[k] < 0.06 * mx) continue;
+          chroma[binPc[k]] += pMag[k];
+          if (rootBin < 0 && pMag[k] >= 0.2 * mx && k * pBinHz <= 700) rootBin = k;
+        }
+        if (rootBin < 0) return null;
+        let rootB = refine(rootBin);
+        // Weak fundamental: peaks at f/3 and 2f/3 mean the strong low peak was the 3rd harmonic
+        const near = (bpos) => {
+          const k = Math.round(bpos);
+          if (k < pkLo || k > pkHi) return 0;
+          return Math.max(pMag[k - 1], pMag[k], pMag[k + 1]);
+        };
+        if (rootB / 3 * pBinHz >= 55 && near(rootB / 3) >= 0.06 * mx && near((2 * rootB) / 3) >= 0.06 * mx) rootB /= 3;
+        const midi = 69 + 12 * Math.log2((rootB * pBinHz) / 440);
+        let mean = 0;
+        for (let i = 0; i < 12; i++) mean += chroma[i] / 12;
+        let n2 = 0;
+        for (let i = 0; i < 12; i++) { chroma[i] -= mean; n2 += chroma[i] * chroma[i]; }
+        n2 = Math.sqrt(n2) + 1e-12;
+        for (let i = 0; i < 12; i++) chroma[i] /= n2;
+        return { midi, pc: ((Math.round(midi) % 12) + 12) % 12, chroma };
+      }
+
+      // Signed melodic step from note a to note b in semitones (octave-safe); 0 = same note
+      function noteStep(a, b) {
+        const pa = a.pitchInfo, pb = b.pitchInfo;
+        if (!pa || !pb) {
+          const dc = 0.85 * (b.centroidMidi - a.centroidMidi);
+          return Math.abs(dc) < 1.0 ? 0 : Math.sign(dc) * Math.min(4, Math.round(Math.abs(dc)));
+        }
+        let corr = 0;
+        for (let i = 0; i < 12; i++) corr += pa.chroma[i] * pb.chroma[i];
+        // Matching peak profile = the same note/chord struck again (even if the root reading
+        // wobbled to the fifth). Measured: re-strikes 0.75-0.95, different chords -0.4..0.35.
+        if (corr >= 0.6) return 0;
+        let d = (((pb.pc - pa.pc) % 12) + 12) % 12;
+        if (d > 6) d -= 12;
+        // Pick the octave of the interval from the measured roots (E up to C is +8, not -4);
+        // fall back to the shortest interval if the readings are more than an octave apart.
+        const raw = pb.midi - pa.midi;
+        let bestD = d;
+        for (const cand of [d - 12, d, d + 12]) {
+          if (Math.abs(cand - raw) < Math.abs(bestD - raw)) bestD = cand;
+        }
+        if (Math.abs(bestD) <= 12) d = bestD;
+        // Same root but a clearly different chord: still a new button
+        if (d === 0) d = raw >= 0 ? 1 : -1;
+        return d;
+      }
+
+      // Lane assignment for a whole passage at once (Viterbi over the lanes). Hard rules: a
+      // different note never shares the previous button, a repeated note always does. Soft goals:
+      // move up for higher notes / down for lower, bigger jumps for bigger intervals, and keep
+      // higher notes toward the right side of the highway.
+      function computeLanes(events, topLane) {
+        const n = events.length;
+        const lanes = new Int8Array(n);
+        if (n === 0) return lanes;
+        const L = topLane + 1;
+        let i = 0;
+        while (i < n) {
+          let j = i + 1;
+          while (j < n && events[j].time - events[j - 1].time <= 2.0) j++;
+          const m = j - i;
+          const steps = new Float32Array(m);
+          const V = new Float32Array(m);
+          for (let k = 1; k < m; k++) {
+            steps[k] = noteStep(events[i + k - 1], events[i + k]);
+            V[k] = V[k - 1] + steps[k];
+          }
+          // Local pitch height in 0..topLane (range over +-8 notes so long passages don't drift)
+          const target = new Float32Array(m);
+          for (let k = 0; k < m; k++) {
+            let lo = Infinity, hi = -Infinity;
+            for (let q = Math.max(0, k - 8); q <= Math.min(m - 1, k + 8); q++) {
+              if (V[q] < lo) lo = V[q];
+              if (V[q] > hi) hi = V[q];
+            }
+            target[k] = hi > lo ? ((V[k] - lo) / (hi - lo)) * topLane : topLane / 2;
+          }
+          const cost = new Float32Array(m * L);
+          const back = new Int8Array(m * L);
+          for (let l = 0; l < L; l++) cost[l] = 0.3 * Math.abs(l - target[0]);
+          for (let k = 1; k < m; k++) {
+            const d = steps[k];
+            const want = Math.abs(d) >= 5 ? 2 : 1;
+            for (let l2 = 0; l2 < L; l2++) {
+              let best = Infinity, arg = 0;
+              for (let l1 = 0; l1 < L; l1++) {
+                let c = cost[(k - 1) * L + l1];
+                if (d === 0) {
+                  if (l2 !== l1) c += 100;
+                } else if (l2 === l1) {
+                  c += 100;
+                } else {
+                  if (Math.sign(l2 - l1) !== Math.sign(d)) c += 3;
+                  c += 0.5 * Math.abs(Math.abs(l2 - l1) - want);
+                }
+                if (c < best) { best = c; arg = l1; }
+              }
+              cost[k * L + l2] = best + 0.3 * Math.abs(l2 - target[k]);
+              back[k * L + l2] = arg;
+            }
+          }
+          let lane = 0;
+          for (let l = 1; l < L; l++) if (cost[(m - 1) * L + l] < cost[(m - 1) * L + lane]) lane = l;
+          for (let k = m - 1; k >= 0; k--) {
+            lanes[i + k] = lane;
+            lane = back[k * L + lane];
+          }
+          i = j;
         }
         return lanes;
       }
 
-      // laneArr: lanes for these events (lower difficulties reuse their Expert lanes, so fret
-      // shapes stay consistent across difficulties as in GH3)
+      // laneArr: lanes for these events (from computeLanes on this difficulty's own sequence)
       function buildDifficultyChart(events, diffName, laneArr) {
         if (events.length === 0) return [];
         const lanes = laneArr;
@@ -2591,19 +2706,21 @@
       const mediumEvents = yield* reduceToShare(0.60, 0.18, 0.45);
       const easyEvents = yield* reduceToShare(0.40, 0.30, 0.95);
 
-      const expertLanes = computeLanes(expertEvents, 3);
-      const laneOfEvent = new Map(expertEvents.map((ev, i) => [ev, expertLanes[i]]));
-      // Easy squeezes the 4 Expert lanes onto 3 (0,1,1,2) like GH3 Easy's 3 frets
-      const lanesFor = (evs, isEasy) => Int8Array.from(evs, ev => {
-        const l = laneOfEvent.get(ev) || 0;
-        return isEasy ? Math.round(l * 2 / 3) : l;
-      });
+      // Pitch of every Expert onset (lower difficulties are subsets and share these objects)
+      if (reportProgress) reportProgress('Tracking note pitches for lane mapping...', 92);
+      for (let i = 0; i < expertEvents.length; i++) {
+        const nextT = i + 1 < expertEvents.length ? expertEvents[i + 1].time : null;
+        expertEvents[i].pitchInfo = analyzeNotePitch(expertEvents[i], nextT);
+        if ((i & 15) === 15) yield;
+      }
 
+      // Each difficulty maps its own note sequence, so no two consecutive different notes share
+      // a button after thinning. Easy uses 3 lanes (GH3 Easy uses 3 frets).
       const charts = {
-        easy: buildDifficultyChart(easyEvents, 'easy', lanesFor(easyEvents, true)),
-        medium: buildDifficultyChart(mediumEvents, 'medium', lanesFor(mediumEvents, false)),
-        hard: buildDifficultyChart(hardEvents, 'hard', lanesFor(hardEvents, false)),
-        expert: buildDifficultyChart(expertEvents, 'expert', expertLanes)
+        easy: buildDifficultyChart(easyEvents, 'easy', computeLanes(easyEvents, 2)),
+        medium: buildDifficultyChart(mediumEvents, 'medium', computeLanes(mediumEvents, 3)),
+        hard: buildDifficultyChart(hardEvents, 'hard', computeLanes(hardEvents, 3)),
+        expert: buildDifficultyChart(expertEvents, 'expert', computeLanes(expertEvents, 3))
       };
 
       if (reportProgress) reportProgress('Charting complete!', 100);
@@ -3111,8 +3228,7 @@
       score: 0,
       combo: 0,
       maxStreak: 0,
-      perfects: 0,
-      goods: 0,
+      hits: 0,
       misses: 0,
       judgedCount: 0,
 
@@ -3361,9 +3477,10 @@
       return Math.min(4, 1 + Math.floor(combo / 10));
     }
 
+    // GH3-style "notes hit" percentage: every hit inside the window counts the same
     function getAccuracyPercent() {
       if (game.judgedCount === 0) return 100.0;
-      return ((game.perfects + game.goods * 0.72) / game.judgedCount) * 100;
+      return (game.hits / game.judgedCount) * 100;
     }
 
     // Only touch the DOM when text changes (avoids per-frame backdrop-filter repaints on iPhone)
@@ -3420,11 +3537,10 @@
       }
     }
 
+    // Hits show the combo only (no PERFECT/GOOD grading, like GH3); misses still say MISS
     function triggerJudgment(type) {
-      if (type === 'PERFECT') {
-        game.judgment = { text: 'PERFECT', color: '#ede0ff', glow: '#b87bff', age: 0, scale: 1.24 };
-      } else if (type === 'GOOD') {
-        game.judgment = { text: 'GOOD', color: '#ffd9f4', glow: '#ff47c8', age: 0, scale: 1.15 };
+      if (type === 'HIT') {
+        game.judgment = { text: '', color: '#ffffff', glow: '#ffffff', age: 0, scale: 1.0 };
       } else {
         game.judgment = { text: 'MISS', color: '#ff707e', glow: '#ff1a35', age: 0, scale: 1.12 };
       }
@@ -3537,8 +3653,7 @@
         game.score = 0;
         game.combo = 0;
         game.maxStreak = 0;
-        game.perfects = 0;
-        game.goods = 0;
+        game.hits = 0;
         game.misses = 0;
         game.judgedCount = 0;
         game.particles = [];
@@ -3727,7 +3842,7 @@
       document.getElementById('res-score').textContent = finalScore.toLocaleString();
       document.getElementById('res-acc').textContent = `${finalAcc.toFixed(1)}%`;
       document.getElementById('res-streak').textContent = String(finalStreak);
-      document.getElementById('res-breakdown').textContent = `${game.perfects} / ${game.goods} / ${game.misses}`;
+      document.getElementById('res-breakdown').textContent = `${game.hits} / ${game.misses}`;
       document.getElementById('overlay-results').classList.add('visible');
     }
 
@@ -3741,8 +3856,10 @@
       updateHudDom();
     }
 
-    // fromSlide: a finger slid into this lane. It may hit a note inside the GOOD window but is
-    // never penalised as a stray/early tap (sliding across empty lanes must not break combo).
+    // Touch-friendly GH3 rules: any hit inside the window builds the combo. A tap when no note is
+    // due does nothing. Tapping the wrong button while a note is due breaks the combo (like a
+    // wrong-fret strum) but the note can still be hit. Early taps never kill a note.
+    // fromSlide: a finger slid into this lane; it may hit a note but is never penalised.
     function handleLanePress(lane, fromSlide) {
       game.laneFlash[lane] = 1.0;
       if (!game.active || game.paused || !game.audioSource || appState.audioCtx?.state !== 'running') return;
@@ -3750,83 +3867,70 @@
       if (game.inCountdown && tNow < game.audioStartOffset - getAudioOffsetSec() - TIMING.GOOD) return;
       let bestNote = null;
       let bestAbs = Infinity;
+      let otherLaneDue = false;
 
       for (let i = 0; i < game.notes.length; i++) {
         const n = game.notes[i];
-        if (n.lane !== lane || n.hit || n.missed) continue;
+        if (n.hit || n.missed) continue;
         const diff = n.time - tNow;
-        if (diff > TIMING.EARLY_MISS) break;
+        if (diff > TIMING.GOOD) break;
+        if (diff < -TIMING.GOOD) continue;
+        if (n.lane !== lane) {
+          otherLaneDue = true;
+          continue;
+        }
         const absDiff = Math.abs(diff);
-        if (diff >= -TIMING.GOOD && absDiff <= TIMING.EARLY_MISS && absDiff < bestAbs) {
+        if (absDiff < bestAbs) {
           bestAbs = absDiff;
           bestNote = n;
         }
       }
 
-      if (fromSlide && (!bestNote || bestAbs > TIMING.GOOD)) return;
-
       if (!bestNote) {
-        // Stray tap with no note nearby: gentle miss feedback & combo break
-        game.combo = 0;
-        triggerJudgment('MISS');
-        playMissClunk();
-        updateHudDom();
+        if (!fromSlide && otherLaneDue) {
+          // Wrong button while a note was due: break the streak, keep the note hittable
+          game.combo = 0;
+          triggerJudgment('MISS');
+          playMissClunk();
+          updateHudDom();
+        }
         return;
       }
 
-      if (bestAbs <= TIMING.GOOD) {
-        bestNote.hit = true;
-        game.judgedCount++;
-        game.combo++;
-        if (game.combo > game.maxStreak) game.maxStreak = game.combo;
+      bestNote.hit = true;
+      game.judgedCount++;
+      game.hits++;
+      game.combo++;
+      if (game.combo > game.maxStreak) game.maxStreak = game.combo;
+      game.score += 100 * getMultiplier(game.combo);
+      triggerJudgment('HIT');
+      spawnFlameBurst(lane, 1.0);
 
-        const mult = getMultiplier(game.combo);
-        if (bestAbs <= TIMING.PERFECT) {
-          game.perfects++;
-          game.score += 100 * mult;
-          triggerJudgment('PERFECT');
-          spawnFlameBurst(lane, 1.15);
-        } else {
-          game.goods++;
-          game.score += 65 * mult;
-          triggerJudgment('GOOD');
-          spawnFlameBurst(lane, 0.85);
+      game.stringShake[lane] = 1.0;
+      if (bestNote.duration > 0) {
+        // A still-tracked sustain in this lane must not be orphaned in the 'holding' state
+        const prev = game.activeSustains[lane];
+        if (prev && prev !== bestNote) {
+          prev.holding = false;
+          prev.sustainDone = true;
         }
-
-        game.stringShake[lane] = 1.0;
-        if (bestNote.duration > 0) {
-          // A still-tracked sustain in this lane must not be orphaned in the 'holding' state
-          const prev = game.activeSustains[lane];
-          if (prev && prev !== bestNote) {
-            prev.holding = false;
-            prev.sustainDone = true;
-          }
-          bestNote.holding = true;
-          game.activeSustains[lane] = bestNote;
-        }
-        updateHudDom();
-      } else {
-        // Too early (>110ms)
-        registerMiss(bestNote);
+        bestNote.holding = true;
+        game.activeSustains[lane] = bestNote;
       }
+      updateHudDom();
     }
 
     function handleLaneRelease(lane) {
       const sus = game.activeSustains[lane];
       if (!sus) return;
       const tailEnd = sus.time + sus.duration;
+      sus.holding = false;
+      game.activeSustains[lane] = null;
       if (liveChartTime() < tailEnd - TIMING.SUSTAIN_GRACE) {
-        // Early sustain release: break combo/multiplier and dim sustain flame
-        sus.holding = false;
+        // Early release (GH3): the sustain stops scoring and dims, the combo is kept
         sus.sustainBroken = true;
-        game.activeSustains[lane] = null;
-        game.combo = 0;
-        playMissClunk();
-        updateHudDom();
       } else {
-        sus.holding = false;
         sus.sustainDone = true;
-        game.activeSustains[lane] = null;
       }
     }
 
